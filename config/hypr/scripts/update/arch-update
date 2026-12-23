@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Full system upgrade with a check before and after (docs/recovery.md).
+#   arch-update           news, snapshot, paru -Syu, verify
+#   arch-update --check   read-only: news, pending updates, verify
+HERE=$(dirname "$(readlink -f "$0")")
+source "$HERE/lib.sh"
+
+check_only=0
+case ${1-} in
+    --check) check_only=1 ;;
+    '') ;;
+    *) echo "usage: arch-update [--check]" >&2; exit 2 ;;
+esac
+
+if ((EUID == 0)); then echo "Run as your own user; it asks for sudo itself." >&2; exit 2; fi
+if ((!check_only)) && [[ ! -t 0 ]]; then echo "Needs a real terminal." >&2; exit 2; fi
+
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/arch-update
+
+news() {
+    head_ "Arch news (newest first)"
+    local since xml
+    since=$(sed -n "$(last_upgrade_line)s/^\[\([0-9-]*\)T.*/\1/p" "$PACLOG")
+    if ! xml=$(curl -fsS --max-time 15 https://archlinux.org/feeds/news/); then
+        warn "Could not fetch the news: read https://archlinux.org/news/ first"
+        return
+    fi
+    python3 -I -c '
+import sys, email.utils, xml.etree.ElementTree as ET
+since = sys.argv[1]
+for item in ET.fromstring(sys.stdin.buffer.read()).iter("item"):
+    day = email.utils.parsedate_to_datetime(item.findtext("pubDate")).date().isoformat()
+    if day < since:
+        continue
+    print("  %s  %s\n              %s" % (day, item.findtext("title"), item.findtext("link")))
+' "$since" <<<"$xml"
+    echo "  (only items since your last upgrade, ${since:-unknown}; nothing listed = nothing new)"
+}
+
+pending() {
+    head_ "Pending updates"
+    local list risky held
+    list=$( { checkupdates; paru -Qua; } 2>/dev/null )
+    if [[ -z $list ]]; then echo "  none found"; return; fi
+    echo "  $(wc -l <<<"$list") packages. The ones that can break the boot or the desktop:"
+    risky=$(grep -E '^(linux|nvidia|systemd|glibc|mesa|mkinitcpio|grub|uwsm|wayland|waybar|libjxl|pacman)[ -]' <<<"$list")
+    if [[ -n $risky ]]; then sed 's/^/    /' <<<"$risky"; else echo "    none"; fi
+    held=$(pacman-conf IgnorePkg | tr '\n' ' ')
+    [[ -z $held ]] || echo "  Held back on purpose (IgnorePkg): $held"
+}
+
+printf '%sarch-update%s\n' "$B" "$N"
+news
+pending
+
+if ((check_only)); then
+    run_checks
+else
+    head_ "Before updating"
+    ls /sys/class/power_supply/BAT* &>/dev/null ||
+        echo "  ${Y}No battery:${N} a power cut during the update leaves a half-installed system."
+    free=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+    echo "  Free space on /: ${free} GB"
+    ((free >= 10)) || { echo "  ${R}Less than 10 GB free. Clean up first.${N}"; exit 1; }
+    read -rp "  Is the power stable, and do you want to go on? [y/N] " a
+    [[ $a == [yY]* ]] || exit 0
+
+    read -rp "  Take a Timeshift snapshot first? (recommended) [Y/n] " a
+    if [[ $a != [nN]* ]]; then
+        if ! sudo timeshift --create --comments "before arch-update"; then
+            read -rp "  ${R}The snapshot failed.${N} Update without one? [y/N] " a
+            [[ $a == [yY]* ]] || exit 1
+        fi
+    fi
+
+    mkdir -p "$STATE"
+    log=$STATE/$(date +%F-%H%M).log
+    since=$(($(wc -l <"$PACLOG") + 1))
+    head_ "Updating (paru -Syu)"
+    # script(1) records the output while pacman's prompts and colours still work;
+    # systemd-inhibit stops sleep or the lid from suspending mid-update.
+    SHELL=/usr/bin/bash systemd-inhibit --what=sleep:idle:handle-lid-switch --who=arch-update \
+        --why="system upgrade" script -qefc "paru -Syu" "$log"
+    rc=$?
+
+    run_checks "$since"
+    ((rc == 0)) || warn "paru ended with an error (code $rc); scroll up or read $log"
+
+    head_ "Messages from the packages"
+    package_messages "$since" | sed 's/^/  /'
+    echo "  (a message asking for grub-install is not urgent: do not run bootloader commands on your own)"
+    { printf '\n=== checks ===\n'; printf 'FAIL %s\n' "${FAILS[@]}"; printf 'WARN %s\n' "${WARNS[@]}"; } >>"$log"
+    echo
+    echo "  Full record: $log"
+fi
+
+head_ "Result"
+if ((${#FAILS[@]})); then
+    printf '  %s%sDO NOT REBOOT OR LOG OUT.%s Your current session still works.\n' "$R" "$B" "$N"
+    printf '    - %s\n' "${FAILS[@]}"
+    echo "  Run: rescue"
+    exit 1
+fi
+printf '  %s%sSAFE TO REBOOT.%s' "$G" "$B" "$N"
+((${#WARNS[@]})) && printf ' (%d note(s) above)' "${#WARNS[@]}"
+echo

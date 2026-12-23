@@ -44,6 +44,7 @@ I was used to how Windows 11 handles the touchpad and window switching, because 
 | `shaders/`, `scripts/*-daemon.sh` | the Cyberpunk look's screen shader, glitch and cursor-motion effects |
 | `panels/` | GTK4 layer-shell panels (Python): Quick Settings, Wi-Fi, Bluetooth, night light, keys, commands |
 | `switcher/` | Alt+Tab with live window previews |
+| `scripts/update/` | `arch-update` (Arch news, snapshot, upgrade, then a SAFE / DO NOT REBOOT check) and `rescue` (a report when the desktop comes up broken; `rescue-check.service` opens it by itself) |
 | `panels/pill-fill` | paints each window's own colours down beside the Waybar pill, so windows seem to reach the bar |
 
 ## Highlights

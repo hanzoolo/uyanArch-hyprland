@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Something is wrong after an update: collect the facts, say what to do, and
+# offer Claude. Works from TTY3 or any terminal (docs/recovery.md).
+export PATH=$HOME/.local/bin:$PATH
+HERE=$(dirname "$(readlink -f "$0")")
+source "$HERE/lib.sh"
+
+PROJECT=${PROJECT:-$HOME/Obsidian/ObsidianMain/arch-linux}
+DIR=${XDG_STATE_HOME:-$HOME/.local/state}/rescue
+mkdir -p "$DIR"
+REPORT=$DIR/report-$(date +%F-%H%M%S).txt
+
+# So hyprctl works from a TTY while a Hyprland is running on tty1.
+log=$(hypr_log)
+if [[ -n $log ]]; then
+    export HYPRLAND_INSTANCE_SIGNATURE=$(basename "$(dirname "$log")")
+fi
+
+collect() {
+    echo "rescue report, $(date '+%F %-I:%M %p'), from $(tty 2>/dev/null || true)"
+    echo "running kernel: $(uname -r)"
+    [[ -z ${1-} ]] || echo "why this opened: $1"
+
+    head_ "Desktop"
+    echo "  Hyprland running: $(pgrep -xi hyprland >/dev/null && echo yes || echo no)"
+    echo "  Config it loaded: $(loaded_config "$log")"
+    echo "  Config expected:  $HYPR_CONF"
+    echo "  Waybar running:   $(pgrep -x waybar >/dev/null && echo yes || echo no)"
+
+    run_checks
+
+    head_ "Key packages changed by the last upgrade"
+    log_since "$(last_upgrade_line)" |
+        grep -E '\[ALPM\] (upgraded|downgraded|removed) (hypr|aquamarine|linux |nvidia|systemd |glibc |mesa |waybar |uwsm |libjxl )' |
+        sed -E 's/^\[([^]]*)\] \[ALPM\] /  \1 /'
+
+    head_ "Messages from the packages"
+    package_messages "$(last_upgrade_line)" | sed 's/^/  /'
+
+    head_ "Session log, warnings and errors"
+    journalctl --user -u 'wayland-wm@*' -b -p warning -n 200 --no-pager -o short 2>&1 |
+        grep -v '^[[:space:]]' | tail -n 20 | cut -c1-160
+}
+
+collect "$@" 2>&1 | tee "$REPORT"
+sed -i 's/\x1b\[[0-9;]*m//g' "$REPORT"    # no colour codes in the file
+
+head_ "What to do"
+cat <<EOF
+  Report saved: $REPORT
+  1. "Config it loaded" differs from "expected": Hyprland changed; roll it back or fix the config.
+     Example that worked: ~/.config/hypr/backups/2026-11-29-hyprland-057-rollback/rollback.sh
+  2. A missing library: reinstall the previous version from /var/cache/pacman/pkg
+       sudo pacman -U /var/cache/pacman/pkg/<name>-<old version>*.pkg.tar.zst
+  3. Put the whole system back:  sudo timeshift --restore
+  No internet? Run: nmtui
+EOF
+
+if [[ -t 0 ]] && command -v claude >/dev/null; then
+    echo
+    read -rp "Open Claude with this report? [Y/n] " a
+    if [[ $a != [nN]* ]]; then
+        cd "$PROJECT" && claude "My desktop or system is broken, probably after an update. Read the report at $REPORT and docs/recovery.md, tell me in plain words what is wrong, and ask before changing anything."
+    fi
+fi
+# Keep a window opened by rescue-check on screen.
+if [[ -n ${RESCUE_HOLD-} && -t 0 ]]; then
+    exec "${SHELL:-/usr/bin/bash}"
+fi

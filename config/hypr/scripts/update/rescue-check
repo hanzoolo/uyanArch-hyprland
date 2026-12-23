@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run at login by rescue-check.service, not by Hyprland: it has to work when
+# hyprland.conf was never loaded. Silent when the desktop came up normally.
+HERE=$(dirname "$(readlink -f "$0")")
+source "$HERE/lib.sh"
+
+sleep "${RESCUE_WAIT:-30}"
+
+# Update this when the config is ported to Lua.
+expect=${RESCUE_EXPECT_CONFIG:-$HOME/.config/hypr/hyprland.conf}
+got=$(loaded_config)
+why=''
+if [[ -n $got && $got != "$expect" ]]; then
+    why="Hyprland loaded $got instead of $expect"
+elif ! pgrep -x "${RESCUE_BAR:-waybar}" >/dev/null; then
+    why="Waybar is not running"
+fi
+[[ -n $why ]] || exit 0
+
+echo "rescue-check: $why"
+term=${RESCUE_TERM:-foot}
+RESCUE_HOLD=1 "$term" --app-id=rescue --title="Rescue: $why" -e "$HERE/rescue" "$why" ||
+    notify-send -u critical "Desktop problem" "$why. Press Ctrl+Alt+F3, log in, run: rescue"
