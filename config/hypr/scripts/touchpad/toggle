@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Touchpad on/off (Fn touchpad key -> XF86TouchpadToggle). Both ELAN nodes are
+# switched: -touchpad is the real one, -mouse is its legacy mouse-mode node.
+# hyprctl can't read a device's `enabled` back, so the state lives in a file.
+#
+# `toggle --reset` runs from gestures.conf (`exec =`, i.e. on every config
+# load): a `hyprctl reload` -- Settings and Looks do one -- drops keyword
+# values, so the touchpad is on again and the state file must say so too.
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr-touchpad-off"
+DEVICES=(elan0504:01-04f3:3091-touchpad elan0504:01-04f3:3091-mouse)
+
+if [[ "$1" == --reset ]]; then
+    rm -f -- "$STATE"
+    exit 0
+fi
+
+if [[ -e "$STATE" ]]; then
+    enable=true;  rm -f -- "$STATE"; msg="On"
+else
+    enable=false; : > "$STATE";      msg="Off"
+fi
+for d in "${DEVICES[@]}"; do
+    hyprctl keyword "device[$d]:enabled" "$enable" >/dev/null
+done
+notify-send -a Touchpad -h string:x-canonical-private-synchronous:touchpad \
+    -i input-touchpad "Touchpad" "$msg"

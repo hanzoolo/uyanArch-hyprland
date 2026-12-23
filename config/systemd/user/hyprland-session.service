@@ -1,0 +1,10 @@
+[Unit]
+Description=Hyprland Session
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/uwsm start hyprland
+Restart=no
+
+[Install]
+WantedBy=default.target

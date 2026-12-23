@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# lesson-capture — SUPER+SHIFT+N: add a lesson.
+#
+# Opens the lesson form (~/.config/taskbar/lesson_add.py, 2026-12-23): pick a branch, a title,
+# the points (one per line), optional details (paste anything) and source. Saving writes
+# lessons/<branch>/<slug>.md in the vault; "Not sure" puts it in lessons/inbox.md for Claude
+# to file. A second press while it is open brings it to the front.
+# (Was a one-line rofi box into inbox.md, 2026-12-20; backup in ../backups/2026-12-23-lessons-add/.)
+exec env GSK_RENDERER=cairo python3 "$HOME/.config/taskbar/lesson_add.py"

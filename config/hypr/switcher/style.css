@@ -1,0 +1,36 @@
+/* hypr-switcher (Alt+Tab) -- layered over the control panels' themed style.css + design.py
+   (the .card look comes from there). Deliberately NO colour literals: every colour is the
+   card's own text colour at some alpha, so a theme/look recolours this for free
+   (memory: edit-themed-files-on-default). */
+
+window.switcher-window { background: transparent; }
+
+.card.switcher {
+  padding: 16px;
+}
+
+.sw-card {
+  padding: 8px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+}
+.sw-card:hover { background: alpha(currentColor, 0.06); }
+.sw-card.selected {
+  background: alpha(currentColor, 0.12);
+  border-color: alpha(currentColor, 0.85);
+}
+
+.sw-title { font-size: 12px; }
+.sw-ws {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: alpha(currentColor, 0.12);
+  opacity: 0.8;
+}
+
+.sw-preview {
+  border-radius: 6px;
+  background: alpha(currentColor, 0.05);
+}
+.sw-preview image { opacity: 0.6; }

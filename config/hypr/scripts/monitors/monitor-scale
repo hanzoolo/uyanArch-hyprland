@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Step the focused monitor's compositor scale through common ratios.
+# Usage: monitor-scale [--reverse | <scale>]
+# Adapted from Omarchy's omarchy-hyprland-monitor-scaling-cycle (persistence redesigned:
+# per-monitor line in 15-overrides.conf rather than rewriting monitors.conf).
+#
+# NOTE: this is Hyprland compositor scaling only — nothing to do with GTK/Qt app scaling.
+
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+SCALES=(1 1.25 1.5 2)
+
+J="$(focused_monitor_json)"
+NAME=$(jq -r '.name' <<<"$J")
+CUR=$(jq -r '.scale' <<<"$J")
+W=$(jq -r '.width' <<<"$J")
+H=$(jq -r '.height' <<<"$J")
+X=$(jq -r '.x' <<<"$J")
+Y=$(jq -r '.y' <<<"$J")
+RATE=$(jq -r '.refreshRate | round' <<<"$J")   # round, like monitor-rate / monitor-status (143.98 -> 144, not 143)
+
+# Un-transform width/height so the mode string matches a real EDID mode
+TR=$(jq -r '.transform' <<<"$J")
+if [[ "$TR" == "1" || "$TR" == "3" || "$TR" == "5" || "$TR" == "7" ]]; then
+  tmp=$W; W=$H; H=$tmp
+fi
+
+case "${1:-}" in
+  --reverse) STEP=-1 ;;
+  "" ) STEP=1 ;;
+  * ) NEW="$1"; STEP=0 ;;
+esac
+
+if [[ "${STEP:-1}" != "0" ]]; then
+  # index of closest configured scale to current (Hyprland snaps fractional scales)
+  idx=0; best=99
+  for i in "${!SCALES[@]}"; do
+    d=$(awk -v a="$CUR" -v b="${SCALES[$i]}" 'BEGIN{d=a-b; if(d<0)d=-d; print d}')
+    awk -v d="$d" -v best="$best" 'BEGIN{exit !(d<best)}' && { best=$d; idx=$i; }
+  done
+  n=${#SCALES[@]}
+  idx=$(( (idx + STEP + n) % n ))
+  NEW="${SCALES[$idx]}"
+fi
+
+LINE="monitor=$NAME,${W}x${H}@${RATE},${X}x${Y},$NEW"
+hyprctl keyword monitor "${LINE#monitor=}" >/dev/null
+persist_monitor_line "$NAME" "$LINE"
+refresh_waybar
+
+notify "Scale $NAME → ${NEW}x"

@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""qs-hover -- open Quick Settings when the pointer rests on Waybar's Arch logo (2026-12-10).
+
+Waybar has no hover command, so this small watcher (systemd user unit qs-hover.service) asks
+Hyprland where the pointer is: every 80 ms while the pointer is near a bar, every 250 ms
+otherwise, over the IPC socket (no process per poll). When the pointer has stayed on the logo
+for DWELL seconds it runs `launch qs --hover`. It fires once per visit: it re-arms only after
+the pointer leaves the logo. The card then closes itself when the pointer leaves the logo and
+the card (_panel.Panel hover mode); a click pins it.
+
+Where the logo is: qs_zone.py (bar-look.py's at-rest offset, moved to the live logo over
+AT-SPI; Waybar's layer gives the bar).
+No bar shown (auto-hidden: Waybar drops to layer level 1; restarting), a fullscreen window over
+it, or a look without the pill = nothing to hover.
+
+Testing: QS_HOVER_TEST=1 imports without running; tick() takes the time and the pointer, and
+`fire` is replaceable.
+"""
+
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qs_zone as Z  # noqa: E402
+
+LAUNCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launch")
+DWELL = 0.15          # s on the logo before it opens (a pass across the bar doesn't)
+NEAR = 120            # px from a bar: poll fast
+FAST, SLOW = 0.08, 0.25
+REFRESH = 2.0         # s between re-reads of the zone file and Waybar's layer
+RECENT_LAUNCH_MS = 800   # a click just opened / closed a panel: leave this visit alone
+
+
+def fire():
+    """Through Hyprland, like a Waybar click: the card (and any app it starts) then lives in the
+    session, not in this service's cgroup, where stopping the service would kill it."""
+    subprocess.Popen(["hyprctl", "dispatch", "exec", f"{LAUNCH} qs --hover"],
+                     start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Watcher:
+    def __init__(self):
+        self.zone, self.bars, self.rects = None, [], []
+        self.next_refresh = 0.0
+        self.since = None         # when the pointer arrived on the logo
+        self.done = False         # fired (or skipped) for this visit
+
+    def refresh(self, now):
+        # every REFRESH, not only when the file changes: the logo moves with the right half's
+        # content, and load_zone() reads its live place (one AT-SPI call, ~1 ms)
+        self.zone = Z.load_zone()
+        self.bars = Z.visible_bars()
+        self.rects = Z.icon_rects(self.zone, self.bars)
+        self.next_refresh = now + REFRESH
+
+    def near(self, pt):
+        return pt is not None and any(by - NEAR <= pt[1] <= by + bh + NEAR
+                                      for _bx, by, _bw, bh in self.bars)
+
+    def tick(self, now, pt, fire_cb=fire):
+        """One poll. Returns the delay until the next one."""
+        if now >= self.next_refresh:
+            self.refresh(now)
+        if any(Z.inside(pt, r) for r in self.rects):
+            if self.since is None:
+                self.since = now
+            elif not self.done and now - self.since >= DWELL:
+                self.done = True
+                age = Z.last_launch_age_ms(int(time.time() * 1000))
+                if (age is None or age > RECENT_LAUNCH_MS) and not Z.fullscreen_under(pt):
+                    fire_cb()
+            return FAST
+        self.since, self.done = None, False
+        return FAST if self.near(pt) else SLOW
+
+
+def main():
+    Z.watch_a11y_link("qs-hover")
+    w = Watcher()
+    while True:
+        now = time.monotonic()
+        time.sleep(w.tick(now, Z.cursor()))
+        if Z.a11y_relink_needed():
+            # our link to the accessibility bus is dead (qs_zone.A11yLink): the logo can't be
+            # followed until a restart; exit 1 and Restart=on-failure starts a fresh process
+            print("[qs-hover] Waybar is on the accessibility bus but this process's link to the "
+                  "bus is gone (dropped by the bus); restarting", file=sys.stderr, flush=True)
+            sys.exit(1)
+
+
+if __name__ == "__main__" and not os.environ.get("QS_HOVER_TEST"):
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

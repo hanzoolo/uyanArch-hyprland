@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Open a Hyprland control panel. Panels never stack:
+#   - clicking the same module again closes the open panel (toggle)
+#   - clicking a different module fades the open one out and opens the new one
+#   - a fast double-click on the same module is ignored (debounced)
+#   - `launch qs --hover` (qs-hover, 2026-12-10: the pointer rests on the Arch logo) opens Quick
+#     Settings in hover mode: it closes when the pointer leaves logo and card. A hover never
+#     closes a card and never replaces another open panel. A click on the logo while a hover
+#     card is up PINS it (the pin file) instead of closing it; the next click closes it.
+#
+# gtk4-layer-shell must be preloaded before libwayland when driven from Python.
+
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+name=${1:?usage: launch <wifi|bt|keys|cmds|qs|night> [--hover]}
+script="$here/$name.py"
+[ -f "$script" ] || { echo "no such panel: $name" >&2; exit 1; }
+
+panels=(wifi bt keys cmds qs night)
+pin="${XDG_RUNTIME_DIR:-/tmp}/hypr-panel-qs.pin"
+
+# --- one launch at a time (2026-12-10) ----------------------------------------
+# A click on the Arch logo and the hover watcher's `--hover` launch can arrive within ms of each
+# other; each then saw "no card open" and two Quick Settings cards started. The lock makes the
+# checks below atomic. fd 9 is closed on the final exec, which releases the lock the moment the
+# panel's process (python3 <panel>.py, what pgrep looks for) exists.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/hypr-panel.lock"
+flock -w 3 9 || true
+
+# --- hover (qs only): open if nothing is open, otherwise do nothing ----------
+if [ "$name" = qs ] && [ "${2:-}" = "--hover" ]; then
+    for p in "${panels[@]}"; do
+        pgrep -f "python3 $here/$p.py" >/dev/null && exit 0
+    done
+    rm -f "$pin"
+    printf '%s %s\n' "$(date +%s%3N)" qs-hover > "${XDG_RUNTIME_DIR:-/tmp}/hypr-panel.last"
+    preload=/usr/lib/libgtk4-layer-shell.so
+    [ -e "$preload" ] && export LD_PRELOAD="$preload"
+    exec python3 "$script" --hover 9>&-
+fi
+
+# --- a click on the logo while a hover card is up: pin it, don't close it ----
+if [ "$name" = qs ] && [ ! -e "$pin" ] && pgrep -f "python3 $script --hover" >/dev/null; then
+    touch "$pin"
+    exit 0
+fi
+
+# --- debounce: same panel clicked twice in quick succession -> ignore --------
+stamp="${XDG_RUNTIME_DIR:-/tmp}/hypr-panel.last"
+now=$(date +%s%3N)
+last_t=0; last_name=
+[ -f "$stamp" ] && read -r last_t last_name < "$stamp" || true
+printf '%s %s\n' "$now" "$name" > "$stamp"
+if [ "$last_name" = "$name" ] && [ "$(( now - last_t ))" -lt 700 ]; then
+    exit 0
+fi
+
+# --- requested panel already open -> toggle it shut (SIGTERM = fade-out) -----
+if pkill -f "python3 $script"; then
+    exit 0
+fi
+
+# --- a different panel is open -> close it first, so panels never stack ------
+for p in "${panels[@]}"; do
+    [ "$p" = "$name" ] && continue
+    pkill -f "python3 $here/$p.py" 2>/dev/null || true
+done
+
+preload=/usr/lib/libgtk4-layer-shell.so
+[ -e "$preload" ] && export LD_PRELOAD="$preload"
+exec python3 "$script" 9>&-

@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# SUPER+Q: close the active window, but ask first (spotlight card, confirm-close.py;
+# Enter = close, Esc = keep open) so an accidental press doesn't close an app.
+#
+#   a plain interactive `claude`     -> "Close this Claude Code window?" (ends the session)
+#   only `claude attach` / `agents`  -> close (a background session keeps running)
+#                                       + a notification saying where to find it
+#   a terminal idle at a shell prompt -> close at once (nothing to lose)
+#   a terminal running something     -> "Close this terminal?" naming the program
+#   any other window                 -> "Close <App>?" (name from its .desktop file)
+#
+# Those are the defaults. ~/.config/hypr/close-rules.json (Settings › Closing windows,
+# SUPER+I) can change each one to "close" (no question) or "ask", per app (window class)
+# and per program running in a terminal. A missing or broken file = the defaults above.
+# Apps and terminal programs it was pressed on are listed in
+# ~/.local/state/close-confirm/seen.json, so Settings can offer them.
+#
+# Closing is `closewindow` (polite, like killactive): apps keep their own save prompts.
+#
+# --dry-run prints the decision instead of acting (for testing). Tests point
+# CLOSE_RULES_FILE / CLOSE_SEEN_FILE at a sandbox (seen is only written in a dry run
+# when CLOSE_SEEN_FILE is set).
+# Docs: arch-linux docs/dev-environment.md › Claude Code: SUPER+Q and Ctrl+Z confirms.
+
+# Hyprland's PATH lacks ~/.local/bin, where claude lives (only fish adds it).
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+
+dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
+versions="$HOME/.local/share/claude/versions/"
+
+if [ $dry = 1 ] && [ -n "${2:-}" ]; then          # --dry-run PID: test any window
+  win=$(hyprctl -j clients 2>/dev/null | jq -c --argjson p "$2" '.[] | select(.pid == $p)' | head -n1)
+else
+  win=$(hyprctl -j activewindow 2>/dev/null)
+fi
+addr=$(jq -r '.address // empty' <<<"$win" 2>/dev/null)
+wpid=$(jq -r '.pid // empty' <<<"$win" 2>/dev/null)
+if [ -z "$addr" ]; then [ $dry = 1 ] && echo "decision: no-window"; exit 0; fi
+class=$(jq -r '.class // empty' <<<"$win" 2>/dev/null)
+lclass=${class,,}
+
+# The rules (one jq call). Anything that isn't "ask"/"close" falls back to the default.
+rules=${CLOSE_RULES_FILE:-$HOME/.config/hypr/close-rules.json}
+seenf=${CLOSE_SEEN_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/close-confirm/seen.json}
+r_default=ask r_idle=close r_busy=ask r_claude=ask r_app=""
+declare -A r_prog
+if [ -s "$rules" ]; then
+  while IFS=$'\t' read -r k v; do
+    case $k in
+      default) r_default=$v ;; terminal_idle) r_idle=$v ;; terminal_busy) r_busy=$v ;;
+      claude) r_claude=$v ;; app) r_app=$v ;; prog:*) r_prog[${k#prog:}]=$v ;;
+    esac
+  done < <(jq -r --arg c "$lclass" '
+      def ok: . == "ask" or . == "close";
+      (to_entries[] | select(.key | IN("default","terminal_idle","terminal_busy","claude"))
+                    | select(.value | ok) | [.key, .value]),
+      ((.apps // {})[$c] // empty | select(ok) | ["app", .]),
+      ((.programs // {}) | to_entries[] | select(.key != "" and (.value | ok)) | ["prog:" + .key, .value])
+      | @tsv' "$rules" 2>/dev/null)
+fi
+
+saw() {   # saw app KEY NAME CLASS | saw program PROG -> seen.json (background, never delays;
+          # keeps the 60 most recent of each kind)
+  [ $dry = 1 ] && [ -z "${CLOSE_SEEN_FILE:-}" ] && return
+  (
+    mkdir -p "${seenf%/*}" && exec 8>"$seenf.lock" && flock -w 2 8 || exit 0
+    old=$(jq -c 'if type == "object" then . else {} end' "$seenf" 2>/dev/null) || old='{}'
+    [ -n "$old" ] || old='{}'
+    jq --indent 1 --arg k "$1s" --arg key "$2" --arg name "${3:-}" --arg cls "${4:-}" \
+       --argjson now "$(date +%s)" '
+      .[$k] = ((.[$k] | if type == "object" then . else {} end)
+               | .[$key] = ((.[$key] | if type == "object" then . else {} end)
+                            | .last = $now | .count = ((.count // 0) + 1)
+                            | if $name != "" then .name = $name else . end
+                            | if $cls != "" then .class = $cls else . end)
+               | to_entries | sort_by(-(.value.last // 0)) | .[:60] | from_entries)' \
+      <<<"$old" >"$seenf.tmp.$$" && mv -f "$seenf.tmp.$$" "$seenf"
+  ) 8>/dev/null &
+}
+
+close() {
+  if [ $dry = 1 ]; then echo "decision: $1"; exit 0; fi
+  hyprctl dispatch closewindow "address:$addr" >/dev/null
+}
+
+# Every descendant of the window's process, via one pass over /proc.
+declare -A kids
+for st in /proc/[0-9]*/stat; do
+  { read -r line <"$st"; } 2>/dev/null || continue   # process may exit mid-scan
+  p=${line%% *}; f=(${line##*) }); pp=${f[1]}   # field after "(comm) state" = ppid
+  kids[$pp]+="$p "
+done
+plain=() bg=0 queue=("$wpid")
+while [ ${#queue[@]} -gt 0 ]; do
+  p=${queue[0]}; queue=("${queue[@]:1}")
+  for c in ${kids[$p]:-}; do queue+=("$c"); done
+  exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
+  [[ $exe == "$versions"* ]] || continue
+  mapfile -d '' -t argv <"/proc/$p/cmdline" 2>/dev/null
+  [ "${argv[0]##*/}" = "claude" ] || continue      # skip helper processes (rg, …)
+  case ${argv[1]:-} in
+    attach|agents|logs) bg=1 ;;
+    *) plain+=("$p") ;;
+  esac
+done
+
+app_name() {    # "Floorp" for class floorp: Name= from its .desktop file, else the class's
+                # last dotted part (dev.taskbar.Dashboard -> Dashboard)
+  local d f n
+  for d in "$HOME/.local/share/applications" /usr/share/applications \
+           /var/lib/flatpak/exports/share/applications "$HOME/.local/share/flatpak/exports/share/applications"; do
+    f="$d/$1.desktop"
+    [ -f "$f" ] || f=$(grep -lixF "StartupWMClass=$1" "$d"/*.desktop 2>/dev/null | head -n1)
+    [ -n "$f" ] && [ -f "$f" ] || continue
+    n=$(sed -n 's/^Name=//p' "$f" | head -n1)
+    [ -n "$n" ] && { printf '%s\n' "$n"; return; }
+  done
+  printf '%s\n' "${1##*.}"
+}
+
+# The rule that decides (why = which one, for --dry-run).
+mode=claude rule=$r_claude why="claude"
+if [ ${#plain[@]} -eq 0 ]; then
+  if [ $bg = 1 ]; then
+    [ $dry = 1 ] || notify-send -a "Claude Code" -i utilities-terminal \
+      "Claude session still running" "Closed the window only. Run claude agents to list your sessions."
+    close "close (background session keeps running)"
+    exit 0
+  fi
+  # Not Claude: every window asks, except a terminal idle at its shell prompt.
+  mode=app
+  case $(readlink "/proc/$wpid/exe" 2>/dev/null) in
+    */foot|*/footclient)
+      # The tty's foreground process group (tpgid), read from the program foot started.
+      name="this terminal" detail="" busy=0 prog=""
+      for c in $(pgrep -P "$wpid"); do
+        { read -r line <"/proc/$c/stat"; } 2>/dev/null || continue
+        comm=${line#*(}; comm=${comm%)*}; f=(${line##*) }); tp=${f[5]}
+        if [ "$tp" = "$c" ]; then
+          case $comm in fish|bash|zsh|sh|dash) continue ;; esac   # shell at its prompt
+        fi
+        busy=1
+        if [ "${tp:-0}" -gt 0 ]; then
+          detail=$(tr '\0' ' ' <"/proc/$tp/cmdline" 2>/dev/null)
+          mapfile -d '' -t fargv <"/proc/$tp/cmdline" 2>/dev/null
+          prog=${fargv[0]##*/}
+          [ -n "$prog" ] || { read -r prog <"/proc/$tp/comm"; } 2>/dev/null
+        fi
+        detail=${detail% }; detail=${detail:-$comm}; prog=${prog:-$comm}; prog=${prog#-}
+        break
+      done
+      if [ $busy = 0 ]; then
+        if [ "$r_idle" = close ]; then close "close (idle terminal)"; exit 0; fi
+        rule=ask why="terminal_idle"
+      else
+        saw program "$prog"
+        rule=${r_prog[$prog]:-$r_busy}
+        why="terminal_busy"; [ -n "${r_prog[$prog]:-}" ] && why="program $prog"
+      fi ;;
+    *)
+      name=$(app_name "$class")
+      detail=$(jq -r '.title // empty' <<<"$win")
+      [ "$detail" = "$name" ] && detail=""
+      [ -n "$lclass" ] && saw app "$lclass" "$name" "$class"
+      rule=${r_app:-$r_default}
+      why="default"; [ -n "$r_app" ] && why="app $lclass" ;;
+  esac
+fi
+if [ "$rule" = close ]; then close "close (rule: $why)"; exit 0; fi
+
+# One confirm at a time: pressing SUPER+Q again while it's up does nothing
+# (the overlay already holds the keyboard; the lock lasts until it's answered).
+if [ $dry = 0 ]; then
+  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/claude-confirm.lock"   # shared with ctrl-z: one card at a time
+  flock -n 9 || exit 0
+fi
+
+lines=() what=""
+if [ $mode = claude ]; then
+  # Name the session(s) in the question: project · title.
+  seen=" "
+  for p in "${plain[@]}"; do
+    # Claude's own per-process file has the id, folder and session name (one jq call;
+    # `claude agents --json` gave the same name but cost 0.2 s before the card showed).
+    sid="" cwd="" sname=""
+    IFS=$'\t' read -r sid cwd sname < <(jq -r '[.sessionId // "", .cwd // "", .name // ""] | @tsv' \
+      "$HOME/.claude/sessions/$p.json" 2>/dev/null)
+    # The same conversation can be open twice (Ctrl+Z, then `claude -r`): list it once.
+    if [ -n "$sid" ]; then [[ $seen == *" $sid "* ]] && continue; seen+="$sid "; fi
+    lines+=("${cwd##*/}${sname:+ · $sname}")
+    what+="\n  • ${cwd##*/}${sname:+ · $sname}"
+  done
+else
+  [ -n "$detail" ] && { lines+=("$detail"); what="\n  • $detail"; }
+fi
+what=${what//&/&amp;}; what=${what//</&lt;}; what=${what//>/&gt;}   # zenity text is Pango markup
+
+if [ $dry = 1 ]; then
+  if [ $mode = claude ]; then printf 'decision: confirm (overlay on %s)%b\n' "$addr" "$what"
+  else printf 'decision: confirm (app: %s%s)\n' "$name" "${detail:+ · $detail}"; fi
+  printf 'rule: %s\n' "$why"
+  exit 0
+fi
+
+# The spotlight overlay over THIS window (confirm-close.py): 0 = close, 1 = keep,
+# anything else = it couldn't run -> fall back to the plain zenity dialog.
+sargs=(); for l in "${lines[@]}"; do sargs+=(--session "$l"); done
+if [ $mode = claude ]; then margs=(--mode close); else margs=(--mode app --name "$name"); fi
+LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo \
+  python3 "$(dirname "$(readlink -f "$0")")/confirm-close.py" --address "$addr" "${margs[@]}" "${sargs[@]}" 2>/dev/null
+case $? in
+  0) close "close (confirmed)"; exit 0 ;;
+  1) exit 0 ;;
+esac
+
+if [ $mode = claude ]; then
+  ztitle="Close Claude Code?"
+  ztext="Claude Code is running in this window:$what\n\nClosing ends the session. (Reopen it later with claude --resume or /resume.)"
+else
+  zname=${name//&/&amp;}; zname=${zname//</&lt;}; zname=${zname//>/&gt;}
+  ztitle="Close $name?"
+  ztext="Close $zname?$what\n\nAnything unsaved in it may be lost."
+fi
+zenity --question --width=380 --title="$ztitle" \
+  --ok-label="Close it" --cancel-label="Keep open" \
+  --text="$ztext\n\n<b>Enter closes it, Esc keeps it.</b>" \
+  && close "close (confirmed)"
+exit 0

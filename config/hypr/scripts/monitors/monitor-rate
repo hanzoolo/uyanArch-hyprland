@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Step or set a monitor's refresh rate, using only rates it actually reports
+# (hyprctl availableModes) at its current resolution.
+# Usage: monitor-rate [--try] [--monitor NAME] [--reverse | <hz>]
+#        monitor-rate --list        JSON array of the active monitors and their rates
+# Without --monitor the focused monitor is used (the old SUPER+CTRL+F12 keybind was removed; the Settings panel calls this with --monitor).
+# The chosen rate is remembered in the rates file (lib.sh), so layout changes and hotplug keep it.
+# --try only switches the running monitor and saves nothing: the Settings panel uses it for the
+# "Keep this rate?" countdown and saves (by calling again without --try) only once it is kept.
+
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+die() { echo "monitor-rate: $*" >&2; exit 1; }
+
+# jq helpers: the monitor's native WxH (Hyprland reports width/height after rotation) and its
+# integer rates at that size.
+JQ_DEFS='
+  def native: if (.transform | IN(1, 3, 5, 7)) then "\(.height)x\(.width)" else "\(.width)x\(.height)" end;
+  def rates: native as $res
+    | [ .availableModes[] | select(startswith($res + "@"))
+        | sub(".*@"; "") | sub("Hz$"; "") | tonumber | round ] | unique;
+'
+
+if [[ "${1:-}" == --list ]]; then
+  hyprctl monitors -j | jq -c "$JQ_DEFS"'[ .[] | {name, description, current: (.refreshRate | round),
+    mirror: ((.mirrorOf // "none") != "none"), rates: rates} ]'
+  exit 0
+fi
+
+TARGET=""; TRY=0
+while [[ "${1:-}" == --try || "${1:-}" == --monitor ]]; do
+  if [[ "$1" == --try ]]; then TRY=1; shift
+  else TARGET="${2:-}"; [[ -n "$TARGET" ]] || die "--monitor needs a connector name"; shift 2
+  fi
+done
+
+if [[ -n "$TARGET" ]]; then
+  J="$(hyprctl monitors -j | jq -c --arg n "$TARGET" '.[] | select(.name == $n)')"
+  [[ -n "$J" ]] || die "$TARGET is not an active monitor"
+else
+  J="$(focused_monitor_json)"
+  [[ -n "$J" ]] || die "no focused monitor"
+fi
+NAME=$(jq -r '.name' <<<"$J")
+CUR=$(jq -r '.refreshRate | round' <<<"$J")
+X=$(jq -r '.x' <<<"$J")
+Y=$(jq -r '.y' <<<"$J")
+SCALE=$(jq -r '.scale' <<<"$J")
+TR=$(jq -r '.transform' <<<"$J")
+RES=$(jq -r "$JQ_DEFS"'native' <<<"$J")
+
+# A mirroring monitor copies its source's mode; a plain monitor= line would break the mirror.
+[[ "$(jq -r '.mirrorOf // "none"' <<<"$J")" == "none" ]] || die "$NAME is mirroring — its rate follows the source screen"
+
+# Distinct integer refresh rates available at the native resolution, ascending.
+mapfile -t RATES < <(jq -r "$JQ_DEFS"'rates[]' <<<"$J")
+
+if [[ ${#RATES[@]} -eq 0 ]]; then
+  notify "$NAME: no alternate refresh rates at $RES"
+  exit 0
+fi
+
+case "${1:-}" in
+  --reverse) DIR=-1 ;;
+  "" ) DIR=1 ;;
+  * ) NEW="$1"; DIR=0
+      [[ "$NEW" =~ ^[0-9]+$ ]] || die "'$NEW' is not a whole number of Hz"
+      [[ " ${RATES[*]} " == *" $NEW "* ]] || die "$NAME does not offer ${NEW} Hz at $RES (has: ${RATES[*]})" ;;
+esac
+
+if [[ "${DIR:-1}" != "0" ]]; then
+  # find current index (closest), then step
+  idx=0; best=99999
+  for i in "${!RATES[@]}"; do
+    d=$(( CUR - RATES[i] )); (( d<0 )) && d=$(( -d ))
+    (( d<best )) && { best=$d; idx=$i; }
+  done
+  n=${#RATES[@]}
+  idx=$(( (idx + DIR + n) % n ))
+  NEW="${RATES[$idx]}"
+fi
+
+LINE="monitor=$NAME,${RES}@${NEW},${X}x${Y},$SCALE"
+[[ "$TR" != "0" ]] && LINE="$LINE,transform,$TR"
+hyprctl keyword monitor "${LINE#monitor=}" >/dev/null
+if [[ "$TRY" == 1 ]]; then
+  refresh_waybar
+  exit 0                       # live only; nothing is written until the change is kept
+fi
+persist_monitor_line "$NAME" "$LINE"
+save_rate "$NAME" "$NEW"
+
+# While mirroring, 25-mirror.conf is sourced after the overrides and bakes in the source
+# screen's rate; patch it too or the next `hyprctl reload` would undo this change.
+if [[ -f "$MIRROR_LAYER" ]]; then
+  tmp="$(mktemp "$STATE_DIR/.mirror.XXXXXX")"
+  awk -F, -v OFS=, -v n="monitor=$NAME" -v hz="$NEW" \
+    '$1 == n && $2 ~ /^[0-9]+x[0-9]+@[0-9.]+$/ { sub(/@.*/, "@" hz, $2) } 1' "$MIRROR_LAYER" > "$tmp"
+  mv "$tmp" "$MIRROR_LAYER"
+fi
+refresh_waybar
+
+notify "Refresh $NAME → ${NEW} Hz"

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# CTRL+Z (Hyprland bind): ask before Ctrl+Z pauses a Claude Code session.
+#
+# Claude Code hard-wires Ctrl+Z: it suspends itself, and the key can't be rebound
+# or blocked from its settings. Hyprland is the only layer that sees the key
+# first, so it catches Ctrl+Z everywhere and decides:
+#
+#   focused foot window (any app-id) whose foreground program is a plain `claude`
+#       -> confirm card over that window (confirm-close.py --mode pause);
+#          "Pause it" sends Ctrl+Z on, anything else drops the key
+#   anything else (other apps, a shell prompt, a paused claude)
+#       -> Ctrl+Z passed straight on, unchanged (e.g. undo)
+#
+# The key is passed on with `hyprctl dispatch sendshortcut`, which goes straight
+# to the window and does not trigger Hyprland binds again (tested, no loop).
+# Limit: this is a plain `bind`, so holding Ctrl+Z doesn't auto-repeat.
+# --dry-run [PID] prints the decision instead (PID = any window's process).
+# Docs: arch-linux docs/dev-environment.md › Claude Code: SUPER+Q and Ctrl+Z confirms.
+
+dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
+versions="$HOME/.local/share/claude/versions/"
+
+if [ $dry = 1 ] && [ -n "${2:-}" ]; then
+  win=$(hyprctl -j clients 2>/dev/null | jq -c --argjson p "$2" '.[] | select(.pid == $p)' | head -n1)
+else
+  win=$(hyprctl -j activewindow 2>/dev/null)
+fi
+IFS=$'\t' read -r addr wpid class < <(jq -r '[.address // "", .pid // "", .class // ""] | @tsv' <<<"$win" 2>/dev/null)
+
+pass() {
+  if [ $dry = 1 ]; then echo "decision: $1"; exit 0; fi
+  [ -n "$addr" ] && hyprctl dispatch sendshortcut "CTRL, Z, address:$addr" >/dev/null
+  exit 0
+}
+
+[ -n "$addr" ] || pass "pass (no window)"
+# Terminals only: foot by its program, so custom app-ids (ai-desk, …) count too.
+case $(readlink "/proc/$wpid/exe" 2>/dev/null) in */foot|*/footclient) ;; *) pass "pass ($class)" ;; esac
+
+# The program in the terminal's foreground: the tty's foreground process group
+# (tpgid), read from the shell foot started. Its leader is that program.
+claude=""
+for c in $(pgrep -P "$wpid"); do
+  { read -r line <"/proc/$c/stat"; } 2>/dev/null || continue
+  f=(${line##*) }); tp=${f[5]}               # fields after "(comm)": state ppid pgrp sid tty tpgid
+  [ "${tp:-0}" -gt 0 ] || continue
+  exe=$(readlink "/proc/$tp/exe" 2>/dev/null) || continue
+  [[ $exe == "$versions"* ]] || continue
+  mapfile -d '' -t argv <"/proc/$tp/cmdline" 2>/dev/null
+  [ "${argv[0]##*/}" = "claude" ] || continue
+  case ${argv[1]:-} in attach|agents|logs) continue ;; esac   # a viewer: Ctrl+Z only detaches
+  claude=$tp; break
+done
+[ -n "$claude" ] || pass "pass (no claude in the foreground)"
+
+# One card at a time (SUPER+Q or Ctrl+Z); a press while one is up is dropped.
+if [ $dry = 0 ]; then
+  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/claude-confirm.lock"   # shared with close-window: one card at a time
+  flock -n 9 || exit 0
+fi
+
+# Name the session on the card: project · session name.
+s="$HOME/.claude/sessions/$claude.json"
+cwd=$(jq -r '.cwd // empty' "$s" 2>/dev/null); name=$(jq -r '.name // empty' "$s" 2>/dev/null)
+label="${cwd##*/}${name:+ · $name}"
+
+if [ $dry = 1 ]; then echo "decision: confirm (pid $claude, ${label:-?})"; exit 0; fi
+
+# The spotlight card: 0 = pause it, 1 = keep working, anything else = it couldn't
+# run -> ask with zenity instead (like close-window), so Ctrl+Z never just vanishes.
+LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo \
+  python3 "$(dirname "$(readlink -f "$0")")/confirm-close.py" --mode pause \
+  --address "$addr" ${label:+--session "$label"} 2>/dev/null
+rc=$?
+if [ $rc -gt 1 ]; then
+  what=${label//&/&amp;}; what=${what//</&lt;}; what=${what//>/&gt;}   # zenity text is Pango markup
+  zenity --question --width=380 --title="Pause Claude Code?" \
+    --ok-label="Pause it" --cancel-label="Keep working" \
+    --text="Claude Code is running in this window${what:+:\n  • $what}\n\nCtrl+Z pauses it; type fg in the shell to bring it back.\n\n<b>Enter pauses it, Esc keeps it running.</b>"
+  rc=$?
+fi
+# sendshortcut reaches the window by address even if it isn't focused (tested).
+[ $rc = 0 ] && hyprctl dispatch sendshortcut "CTRL, Z, address:$addr" >/dev/null
+exit 0

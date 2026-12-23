@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SUPER+N: jump to the terminal of a Claude Code notification, without the mouse.
+#
+# mako's notifications never take keyboard focus, so this lists the open Claude ones
+# (makoctl list -j) and "clicks" the chosen one with `makoctl invoke -n ID default`.
+# The click is handled by ~/.claude/hooks/claude-notify-click, the process waiting on
+# that notification: it focuses the terminal (Hyprland switches workspace), checks the
+# window still exists, and the notification closes.
+#
+#   none open  -> short notice
+#   one open   -> jump at once
+#   several    -> rofi list at the top-right: approvals first, then newest; ↑↓ / type to
+#                 filter, Enter jumps, Esc cancels
+#
+# Only notifications whose waiter is still running are listed (it keeps
+# $XDG_STATE_HOME/claude-notify/live/<id>): one restored from mako's history, or whose
+# waiter died, would do nothing on Enter.
+#
+# The "none" notice is Hyprland's own (`hyprctl notify`), not a mako notification: mako
+# plays a sound for every notification and would add an app to Settings > Notifications.
+
+live="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notify/live"
+alive=$(ls -1 "$live" 2>/dev/null | grep -E '^[0-9]+$' | jq -R 'tonumber' | jq -sc '.')
+[ -n "$alive" ] || alive='[]'
+
+entries=$(makoctl list -j 2>/dev/null | jq -r --argjson alive "$alive" '
+  [ .[] | select((.app_name == "Claude Code · Approval" or .app_name == "Claude Code")
+                 and (.actions // {} | has("default"))
+                 and (.id as $i | $alive | index($i) != null)) ]
+  | sort_by([ (if .app_name == "Claude Code · Approval" then 0 else 1 end), -.id ])
+  | .[] | [ (.id|tostring), (.summary // ""), ((.body // "") | gsub("[\t\n]"; " ")) ] | join("\t")
+' 2>/dev/null)
+
+if [ -z "$entries" ]; then
+  hyprctl notify 1 1500 0 "No Claude notifications" >/dev/null 2>&1
+  exit 0
+fi
+
+ids=() lines=()
+while IFS=$'\t' read -r id summary body; do
+  ids+=("$id")
+  icon="󰋼"; [ "$summary" = "Claude needs you" ] && icon="󰀦"
+  lines+=("$icon  $summary · $body")
+done <<<"$entries"
+
+if [ ${#ids[@]} -eq 1 ]; then
+  pick=0
+else
+  pick=$(printf '%s\n' "${lines[@]}" | rofi -dmenu -i -no-custom -no-show-icons -format i \
+          -p "Claude" -mesg "Enter: go to that terminal" \
+          -theme-str 'window {width: 600px; location: north east; anchor: north east; x-offset: -8px; y-offset: 8px;}') \
+    || exit 0                                       # Esc
+fi
+[[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -lt ${#ids[@]} ] || exit 0
+makoctl invoke -n "${ids[$pick]}" default >/dev/null 2>&1
+exit 0

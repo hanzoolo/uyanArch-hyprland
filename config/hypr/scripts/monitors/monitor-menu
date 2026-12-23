@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Compact display-control menu for the Waybar custom/monitors module (left-click).
+# Thin wrapper over the other monitor-* scripts — owns no state.
+
+set -euo pipefail
+DIR="$(dirname "$0")"
+source "$DIR/lib.sh"
+
+CUR="$(active_name)"; [[ -z "$CUR" ]] && CUR="default"
+ext=""; external_connected && ext=" " || ext=" (no external)"
+
+options=$(cat <<EOF
+󰍹  Extend — external right
+󰍹  Extend — external left
+󰍹  Extend — external above
+󰍹  Extend — external below
+󰃟  External only
+󰌢  Laptop only
+󰑤  Mirror
+󰊐  Scale +
+󰝞  Scale −
+󰑐  Refresh rate +
+EOF
+)
+
+pick=$(printf '%s\n' "$options" | rofi -dmenu -no-show-icons -p "Display  [$CUR]$ext" -no-custom -theme-str 'window {width: 420px;}' || true)
+[[ -z "$pick" ]] && exit 0
+
+case "$pick" in
+  *"Extend — external right"*) exec "$DIR/monitor-profile" extend-right ;;
+  *"Extend — external left"*)  exec "$DIR/monitor-profile" extend-left ;;
+  *"Extend — external above"*) exec "$DIR/monitor-profile" extend-top ;;
+  *"Extend — external below"*) exec "$DIR/monitor-profile" extend-bottom ;;
+  *"External only"*)           exec "$DIR/monitor-profile" external ;;
+  *"Laptop only"*)             exec "$DIR/monitor-profile" laptop ;;
+  *"Mirror"*)                  exec "$DIR/monitor-mirror" toggle ;;
+  *"Scale +"*)                 exec "$DIR/monitor-scale" ;;
+  *"Scale −"*)                 exec "$DIR/monitor-scale" --reverse ;;
+  *"Refresh rate +"*)          exec "$DIR/monitor-rate" ;;
+esac

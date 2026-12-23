@@ -1,0 +1,589 @@
+/* Shared theme for the Hyprland control panels (wifi.py, bt.py).
+   Matches the Waybar "pill" look: dark ground, hairline light border, radius 12,
+   JetBrainsMono. Keep this the single source of visual truth for the panels. */
+
+/* the layer-surface window must be transparent, otherwise GTK paints an opaque
+   theme-coloured rectangle behind the rounded card (the "dark screen"). */
+window,
+window.background,
+.panel-root,
+revealer {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.card {
+  background: rgba(15, 15, 15, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  border-radius: 14px;
+  padding: 14px;
+  color: #ffffff;
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 13px;
+}
+
+/* header ------------------------------------------------------------------ */
+.card .title {
+  font-size: 14px;
+  font-weight: bold;
+}
+.state-dot {
+  font-size: 11px;
+  margin-right: 2px;
+}
+.state-dot.ok      { color: #22c55e; }
+.state-dot.off     { color: #6b7280; }
+.state-dot.busy    { color: #f59e0b; }
+.subtle { color: #9ca3af; }
+
+/* rows ------------------------------------------------------------------- */
+.row {
+  padding: 7px 8px;
+  border-radius: 9px;
+  min-height: 20px;
+}
+.row:hover { background: rgba(255, 255, 255, 0.06); }
+.row.active { background: rgba(255, 255, 255, 0.10); }
+.row .name { }
+.row .meta { color: #9ca3af; font-size: 11px; }
+
+.list {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 10px;
+  padding: 3px;
+}
+scrolledwindow.list-scroll {
+  min-height: 90px;
+}
+
+/* controls ------------------------------------------------------------- */
+button.pill {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 9px;
+  padding: 5px 10px;
+  color: #ffffff;
+}
+button.pill:hover { background: rgba(255, 255, 255, 0.14); }
+button.pill.accent { border-color: rgba(245, 158, 11, 0.55); }
+button.pill.danger { border-color: rgba(239, 68, 68, 0.55); }
+
+separator { background: rgba(255, 255, 255, 0.10); min-height: 1px; margin: 8px 2px; }
+
+entry {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  padding: 5px 8px;
+  color: #ffffff;
+}
+
+.qr {
+  background: #ffffff;
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.hint { color: #f59e0b; font-size: 11px; }
+.error { color: #ef4444; font-size: 11px; }
+
+/* keybind cheatsheet (keys.py) ------------------------------------------- */
+/* A wide, centred, read-only card. Same ground/border/radius as every other
+   panel; only the density differs -- a reference sheet is meant to be scanned,
+   so rows are tight and colour is used for one thing only: separating the key
+   you press (bright) from what it does (muted). */
+.card.keys {
+  padding: 16px 18px;
+  /* denser and more opaque than the small panels: this card covers a lot of
+     screen, often over a bright browser, and it is read, not glanced at. */
+  background: rgba(13, 13, 13, 0.975);
+}
+.card.keys .title {
+  font-size: 15px;
+}
+
+.keys-cat {
+  color: #f5a623;                    /* accent -- category headings only */
+  font-size: 11px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  margin-top: 12px;
+  margin-bottom: 3px;
+  padding-left: 2px;
+}
+.keys-row {
+  padding: 2px 4px;
+  border-radius: 7px;
+}
+.keys-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.keys-combo {
+  color: #ffffff;
+  font-size: 12px;
+}
+.keys-desc {
+  color: #9ca3af;
+  font-size: 12px;
+}
+
+/* search box -- same treatment as the terminal cheatsheet's */
+.card.keys entry.keys-search {
+  font-size: 12.5px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.card.keys entry.keys-search:focus-within {
+  border-color: rgba(245, 166, 35, 0.55);
+}
+.card.keys entry.keys-search,
+.card.keys entry.keys-search:focus,
+.card.keys entry.keys-search:focus-visible,
+.card.keys entry.keys-search text {
+  outline: none;
+  box-shadow: none;
+}
+/* highlight-only search: non-matches dim in place, hits get a wash, and the
+   current hit (Enter steps through them) gets a border */
+.keys-row.dim {
+  opacity: 0.28;
+}
+.keys-row.hit {
+  background: rgba(255, 255, 255, 0.13);
+}
+.keys-row.cur {
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(245, 166, 35, 0.6);
+}
+
+scrolledwindow.keys-scroll {
+  background: transparent;
+}
+.keys-foot {
+  color: #6b7280;
+  font-size: 10px;
+  margin-top: 12px;
+}
+
+/* terminal command cheatsheet (cmds.py) ---------------------------------- */
+/* Same ground, border and radius as every other panel -- this is the keybind
+   sheet's denser sibling, so it borrows .keys' reading-surface treatment and
+   adds only what a searchable list needs: a category rail, a filter box, and
+   one clearly-marked warning block. Colour carries exactly three meanings:
+   accent = the command name and category, grey = prose, amber-bordered = read
+   this before you run it. */
+.card.cmds {
+  padding: 16px 18px;
+  background: rgba(13, 13, 13, 0.975);
+}
+.card.cmds .title {
+  font-size: 15px;
+}
+
+/* filter box -- the first thing focused when the card opens */
+.card.cmds entry.cmds-search {
+  font-size: 12.5px;
+  padding: 7px 10px;
+  margin-bottom: 4px;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.card.cmds entry.cmds-search:focus-within {
+  border-color: rgba(245, 166, 35, 0.55);
+}
+/* the stock theme draws a blue accent ring on a focused entry, which is the
+   one colour in this card that means nothing -- the amber border already says
+   "focused". */
+.card.cmds entry.cmds-search,
+.card.cmds entry.cmds-search:focus,
+.card.cmds entry.cmds-search:focus-visible,
+.card.cmds entry.cmds-search text {
+  outline: none;
+  box-shadow: none;
+}
+
+/* category rail ---------------------------------------------------------- */
+.cmds-nav {
+  border-right: 1px solid rgba(255, 255, 255, 0.10);
+  padding-right: 10px;
+}
+button.cmds-nav-item {
+  background: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 4px 8px;
+  min-height: 0;
+  color: #c3cad4;
+  font-size: 11.5px;
+  font-weight: normal;
+}
+button.cmds-nav-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+/* a category with no search hits dims in place rather than disappearing, so
+   the rail never reflows while you type */
+button.cmds-nav-item.empty {
+  color: #4b5563;
+}
+
+/* the list --------------------------------------------------------------- */
+.cmds-cat {
+  color: #f5a623;
+  font-size: 11px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  margin-top: 16px;
+  margin-bottom: 4px;
+  padding-left: 2px;
+}
+.cmds-entry {
+  padding: 5px 6px 6px 6px;
+  border-radius: 8px;
+}
+.cmds-entry:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.cmds-name {
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: bold;
+}
+.cmds-desc {
+  color: #9ca3af;
+  font-size: 12px;
+}
+/* detail lines are one Pango-markup label; only size and indent are CSS,
+   the per-field colours are in cmds.py's PALETTE */
+.cmds-detail {
+  font-size: 11.5px;
+  margin-top: 2px;
+  margin-left: 8px;
+}
+.cmds-warn {
+  color: #e8c07a;
+  font-size: 11.5px;
+  background: rgba(245, 166, 35, 0.07);
+  border-left: 2px solid rgba(245, 166, 35, 0.55);
+  border-radius: 4px;
+  padding: 5px 8px;
+  margin-top: 5px;
+  margin-left: 8px;
+}
+
+scrolledwindow.cmds-scroll {
+  background: transparent;
+}
+.cmds-foot {
+  color: #6b7280;
+  font-size: 10px;
+  margin-top: 10px;
+}
+
+/* Quick Settings (qs.py) -------------------------------------------------- */
+/* The Arch-logo card: three columns (controls | sound, media, devices |
+   notifications) under a header with the search. Same ground and border as
+   every panel. Sky blue (#7dcfff, the bar's cava colour, 2026-12-09) marks what
+   is ON and what is under the pointer; amber is kept for "needs attention" only
+   (the update card), matching the amber dot on the bar's Arch logo. */
+.card.qs {
+  padding: 16px 18px 18px 18px;
+  background: rgba(13, 13, 13, 0.975);
+}
+.qs-user { font-size: 14px; font-weight: bold; }
+.qs-uptime { font-size: 11px; }
+.avatar-frame {
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  min-width: 44px;
+  min-height: 44px;
+}
+.card.qs entry.qs-search {
+  font-size: 12.5px;
+  padding: 7px 10px;
+  border-color: rgba(255, 255, 255, 0.22);
+  margin: 0 16px;
+}
+.card.qs entry.qs-search:focus-within { border-color: rgba(125, 207, 255, 0.55); }
+.card.qs entry.qs-search,
+.card.qs entry.qs-search:focus,
+.card.qs entry.qs-search:focus-visible,
+.card.qs entry.qs-search text { outline: none; box-shadow: none; }
+/* :not(.pill): the Wi-Fi / Bluetooth / Night light pages inside QS (2026-12-12) keep their
+   outlined pill buttons; QS itself has none */
+.qs button:not(.pill) {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: #ffffff;
+  padding: 0;
+  min-height: 0;
+  min-width: 0;
+}
+.qs button.head-btn {
+  font-size: 17px;
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.qs button.head-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.qs-section {
+  color: #9ca3af;
+  font-size: 10.5px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  margin: 0 2px 2px 2px;
+}
+.qs-section.gap-top { margin-top: 10px; }
+.notes-head { margin-top: 8px; }
+
+/* tiles */
+.tile {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 12px;
+  min-height: 56px;
+}
+.tile:hover { background: rgba(255, 255, 255, 0.10); }
+.tile.on {
+  background: rgba(125, 207, 255, 0.18);
+  border-color: rgba(125, 207, 255, 0.55);
+}
+.tile.busy { opacity: 0.6; }
+.qs button.tile-main { padding: 8px 10px; border-radius: 12px; }
+.qs button.tile-arrow {
+  padding: 0 9px;
+  border-left: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 0 12px 12px 0;
+  font-size: 14px;
+  color: #9ca3af;
+}
+.qs button.tile-arrow:hover { color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+.tile-icon {
+  font-size: 17px;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+}
+.tile.on .tile-icon { background: #7dcfff; color: #0f0f0f; }
+.tile-name { font-size: 12.5px; font-weight: bold; }
+.tile-state { font-size: 11px; color: #9ca3af; }
+.tile.on .tile-state { color: #ffffff; }
+
+/* sliders */
+.slider-row { min-height: 34px; }
+.qs button.slider-icon {
+  font-size: 17px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+}
+.qs button.slider-icon:hover { background: rgba(255, 255, 255, 0.14); }
+.muted button.slider-icon { color: #ef4444; }
+.qs scale trough {
+  min-height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+}
+.qs scale highlight { border-radius: 999px; background: #7dcfff; }
+.qs scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -5px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: none;
+  box-shadow: none;
+}
+.qs scale marks indicator { min-height: 4px; min-width: 1px; color: rgba(255, 255, 255, 0.45); }
+.slider-pct { font-size: 12px; color: #9ca3af; }
+.qs .muted scale highlight { background: #6b7280; }
+.qs button.slider-chev {
+  font-size: 13px;
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 8px;
+  color: #9ca3af;
+}
+.qs button.slider-chev:hover,
+.qs button.slider-chev.open { background: rgba(255, 255, 255, 0.10); color: #ffffff; }
+.dev-list {
+  margin: 2px 0 4px 40px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.qs button.dev-row { padding: 5px 8px; border-radius: 8px; }
+.qs button.dev-row:hover { background: rgba(255, 255, 255, 0.08); }
+.dev-check { color: #7dcfff; min-width: 14px; }
+.dev-name { font-size: 12px; }
+.qs button.dev-row.current .dev-name { font-weight: bold; }
+
+/* media */
+.media-card {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 12px;
+  padding: 10px;
+}
+.art-frame { border-radius: 10px; min-width: 64px; min-height: 64px; }
+.art-glyph {
+  font-size: 26px;
+  color: #9ca3af;
+  background: rgba(255, 255, 255, 0.07);
+}
+.m-title { font-weight: bold; font-size: 13px; }
+.m-artist { font-size: 11.5px; }
+.m-player { font-size: 10.5px; color: #6b7280; }
+.qs button.m-btn {
+  font-size: 15px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 999px;
+}
+.qs button.m-btn:hover { background: rgba(255, 255, 255, 0.10); }
+.qs button.m-btn.m-play { background: #7dcfff; color: #0f0f0f; }
+.m-progress trough { min-height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.10); }
+.m-progress progress { min-height: 4px; border-radius: 999px; background: #ffffff; }
+.m-time { font-size: 10.5px; }
+.no-media {
+  padding: 18px 0;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+/* devices */
+
+.device {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 999px;
+  padding: 6px 12px;
+}
+.dev-glyph { font-size: 15px; }
+.dev-label { font-size: 12px; }
+.dev-pct { font-size: 12px; color: #22c55e; }
+.dev-pct.low { color: #ef4444; }
+
+/* notifications */
+.qs button.small-btn {
+  font-size: 11.5px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+.qs button.small-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.qs button.small-btn.icon { padding: 4px 8px; font-size: 13px; }
+.qs button.small-btn.accent { border-color: rgba(125, 207, 255, 0.55); color: #7dcfff; }
+.qs button.small-btn:disabled { opacity: 0.4; }
+.sys-card {
+  border-radius: 12px;
+  padding: 9px 10px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.sys-card.alert { border: 1px solid rgba(245, 166, 35, 0.55); }
+.sys-glyph { font-size: 19px; }
+.sys-glyph.upd { color: #f5a623; }
+.sys-glyph.ok { color: #22c55e; }
+.sys-head { font-weight: bold; font-size: 12.5px; }
+.sys-sub { font-size: 11px; }
+.sys-line { font-size: 11.5px; }
+.sys-line.bad { color: #ef4444; }
+.sys-line.warn { color: #f59e0b; }
+scrolledwindow.notes-scroll { background: transparent; }
+.notes { padding-right: 2px; }
+.note {
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 10px;
+  padding: 8px 6px 8px 10px;
+}
+.note.live { background: rgba(255, 255, 255, 0.08); }
+.note.critical { border-left: 3px solid #ef4444; }
+.qs button.note-main { border-radius: 8px; }
+.qs button.note-main:hover { background: rgba(255, 255, 255, 0.06); }
+.note-app { font-size: 10.5px; color: #7dcfff; }
+.note-live { font-size: 10px; color: #9ca3af; }
+.note-summary { font-size: 12.5px; font-weight: bold; }
+.note-body { font-size: 11.5px; color: #9ca3af; }
+.qs button.note-x {
+  font-size: 12px;
+  color: #6b7280;
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 6px;
+}
+.qs button.note-x:hover { color: #ffffff; background: rgba(255, 255, 255, 0.10); }
+.empty-glyph { font-size: 26px; color: #6b7280; }
+
+/* search results */
+.qs button.result { padding: 7px 9px; border-radius: 9px; }
+.qs button.result:hover,
+.qs button.result:focus-visible { background: rgba(255, 255, 255, 0.08); }
+/* in-place pages: the CONTROLS column's ‹ TITLE row, content and calculator (no colour
+   literals: style.css is a theme target) */
+.qs-nav { min-height: 28px; }
+.qs button.qs-back { padding: 2px 8px; font-size: 14px; }
+.qs-page-scroll { background: transparent; }
+.qs-page-scroll scrollbar { background: transparent; border: none; }
+.qs-page-scroll scrollbar slider {
+  min-width: 4px;
+  border: none;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.25);
+}
+.qs button.qs-opt:disabled { opacity: 0.4; }
+.qs-calc-result { font-size: 20px; font-weight: bold; margin: 4px 2px; }
+.res-glyph { font-size: 16px; color: #9ca3af; min-width: 22px; }
+.res-title { font-size: 12.5px; }
+.res-sub { font-size: 11px; }
+.no-match { padding: 6px 9px; font-size: 11.5px; }
+
+/* hover glow (2026-12-09): everything clickable lights up sky blue under the
+   pointer (and on keyboard focus). Last in the block, so it wins over the
+   plain hovers above. */
+.tile:hover {
+  background: rgba(125, 207, 255, 0.10);
+  border-color: rgba(125, 207, 255, 0.40);
+}
+.tile.on:hover {
+  background: rgba(125, 207, 255, 0.26);
+  border-color: rgba(125, 207, 255, 0.75);
+}
+.tile:hover .tile-icon { background: rgba(125, 207, 255, 0.22); }
+.tile.on:hover .tile-icon { background: #7dcfff; }
+.tile:hover .tile-state { color: #ffffff; }
+.qs button.head-btn:hover,
+.qs button.slider-icon:hover,
+.qs button.m-btn:hover,
+.qs button.slider-chev:hover,
+.qs button.dev-row:hover,
+.qs button.note-main:hover,
+.qs button.result:hover,
+.qs button.head-btn:focus-visible,
+.qs button.result:focus-visible,
+.qs button.dev-row:focus-visible {
+  background: rgba(125, 207, 255, 0.14);
+  color: #b4e3ff;
+}
+.qs button.tile-arrow:hover { background: rgba(125, 207, 255, 0.18); color: #b4e3ff; }
+.qs button.small-btn:hover {
+  background: rgba(125, 207, 255, 0.14);
+  border-color: rgba(125, 207, 255, 0.55);
+}
+.qs button.note-x:hover { background: rgba(125, 207, 255, 0.16); color: #ffffff; }
+.qs button.m-btn.m-play:hover { background: #b4e3ff; color: #0f0f0f; }
+/* only a notification that does something on click (an on-screen one with a default
+   action) glows; the others keep just the ✕ hover */
+.note.clickable:hover {
+  background: rgba(125, 207, 255, 0.10);
+  box-shadow: inset 0 0 0 1px rgba(125, 207, 255, 0.35);
+}
+.qs scale slider:hover { box-shadow: 0 0 0 4px rgba(125, 207, 255, 0.28); }
+.qs scale:hover highlight { background: #b4e3ff; }
+.qs .muted scale:hover highlight { background: #9ca3af; }

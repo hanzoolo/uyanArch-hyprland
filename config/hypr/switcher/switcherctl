@@ -1,0 +1,24 @@
+#!/bin/sh
+# switcherctl next|prev|down3|commit|cancel -- talk to the Alt+Tab switcher (hypr-switcher).
+# Run by the Hyprland binds (conf.d/keybinds.conf, submap "switcher"). One word per line into
+# the daemon's FIFO. If the daemon isn't there, `next`/`prev` fall back to the old rofi
+# switcher, so Alt+Tab never stops working.
+fifo="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr-switcher.fifo"
+word=${1:?usage: switcherctl next|prev|down3|commit|cancel}
+
+# Write first, no checks in front: Tab and the Alt release each start one of these, and a quick
+# tap must reach the daemon in that order. (A `pgrep` here cost 20-50 ms each and let `commit`
+# overtake `next`: the switcher then opened with nothing left to close it -- 2026-12-16.)
+# With the daemon dead nobody reads the FIFO, the open blocks, and the timeout falls through.
+if [ -p "$fifo" ] && timeout 0.3 sh -c 'printf "%s\n" "$1" > "$2"' _ "$word" "$fifo"; then
+    exit 0
+fi
+
+case "$word" in
+    next|prev)
+        hyprctl dispatch submap reset >/dev/null
+        exec rofi -show window -kb-accept-entry Alt_L \
+            -icon-theme "$(gsettings get org.gnome.desktop.interface icon-theme | tr -d \')" ;;
+    down3)  # Hyprland's 3 fingers down, no daemon: show desktop directly
+        exec ~/.config/hypr/scripts/touchpad/show-desktop ;;
+esac

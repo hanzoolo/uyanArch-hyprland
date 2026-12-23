@@ -1,0 +1,1608 @@
+#!/usr/bin/env python3
+"""pill-fill (2026-12-10): make the windows look as if they reach down beside the Waybar pill,
+without covering anything.
+
+Tiled windows can't reach the strip beside the pill: Waybar reserves the whole bottom edge and a
+Wayland window is one rectangle the app draws. So this is an illusion. One click-through layer
+surface per monitor paints, under each bottom-row tiled window, that window's frame -- its colour
+and its 1 px border -- down to the screen edge, with a notch that keeps `gaps_out` px around the
+pill (curved over its top corners, then straight down). It also paints the window's own bottom
+border row and its rounded-corner notches (both OUTSIDE the window's content), so window +
+extension read as one shape. With the bar on TOP (2026-12-12) it is the mirror image: the
+top-row windows reach up, the notch curves under the pill. Plans are made in mirrored
+coordinates (mirror_y) and drawn through a flipped cairo context, so one drawing code serves
+both edges; only the anchors, the gap, the seam and the sampled rows are per edge. Nothing is
+drawn over window content, over the pill or over a floating window (cut out of the fill).
+
+Where things are:
+  * windows, monitors, gaps, rounding, border colours: Hyprland IPC (qs_zone.ipc);
+  * the pill's exact ends: Waybar's widgets over AT-SPI -- per bar frame, the island-l panel's x
+    and the island-r panel's x + width (window coords; the bar is full-width, so = monitor x).
+    A frame is matched to its monitor by its workspace buttons' names;
+  * the fill colour: a left-to-right gradient of each window's second-last content row (grim,
+    every 5 s), each 16 px block's most common colour, so text pixels don't skew it; blocks
+    unlike the row's background (a thumbnail) take the background;
+  * a SEE-THROUGH app (foot: foot.ini background + alpha) instead gets its own tint at its alpha
+    x Hyprland's window opacity, on a layer Hyprland blurs (layerrule in hyprland.conf), so the
+    wallpaper's texture carries on below the window exactly as it shows through it.
+
+Limits: a gradient of one row (no content continues there), it can't be clicked (clicks fall
+through to the wallpaper), and a monitor whose windows move clears and eases back in after the
+animation (it can't follow Hyprland's animation frames).
+
+Hidden when: the bar is auto-hidden or not the Pill look; a fullscreen window or a special
+workspace is shown; no tiled window touches the bar's edge.
+
+  pill-fill                    run the overlay (systemd user unit pill-fill.service)
+  pill-fill enabled            "true" / "false": is the unit enabled (Settings > Waybar switch)
+  pill-fill enable true|false  enable --now / disable --now the unit
+
+Which windows get a fill: ~/.local/state/pill-fill/state.json {"windows": "all" | "apps" |
+"terminals"} (Settings > Waybar > Fill under; terminals = the TERMINALS classes), re-read on change.
+
+Testing: PILL_FILL_TEST=1 imports without running; bottom_row(), floating_cuts(), mirror_y(),
+bar_at_top(), shapes(), draw_shapes(), colour_stops(), corner_colours(), smooth_stops(), edges(),
+foot_tint(), fit_alpha(), tint_band(), row_covered(), match_frames(), fill_wanted() are pure.
+PILL_FILL_DEBUG=1 traces samples, fits and wallpaper pauses. PILL_FILL_APP_ID runs a copy beside
+the live one (the real id forwards to it). PILL_FILL_STATE points at a sandbox Fill under file.
+"""
+
+import os
+import sys
+
+PRELOAD = "/usr/lib/libgtk4-layer-shell.so"
+UNIT = "pill-fill.service"
+
+
+def _cli(argv):
+    import subprocess
+    if argv[0] == "enabled":
+        r = subprocess.run(["systemctl", "--user", "is-enabled", UNIT], capture_output=True)
+        print("true" if r.returncode == 0 else "false")
+        return 0
+    if argv[0] == "enable" and len(argv) == 2:
+        on = argv[1].lower() in ("1", "true", "on", "yes")
+        r = subprocess.run(["systemctl", "--user", "enable" if on else "disable", "--now", UNIT],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr.strip(), file=sys.stderr)
+        return r.returncode
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    sys.exit(_cli(sys.argv[1:]))
+
+# gtk4-layer-shell must be loaded before libwayland when driven from Python (as hypr/panels/launch)
+if (__name__ == "__main__" and not os.environ.get("PILL_FILL_TEST")
+        and PRELOAD not in os.environ.get("LD_PRELOAD", "") and os.path.exists(PRELOAD)):
+    os.environ["LD_PRELOAD"] = PRELOAD
+    os.environ.setdefault("GSK_RENDERER", "cairo")          # house rule: no NVIDIA per process
+    os.environ.setdefault("GDK_DISABLE", "gl,vulkan")
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
+import math  # noqa: E402
+import re  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from collections import Counter  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import qs_zone as Z  # noqa: E402
+
+POLL_MS = 1000         # geometry (split resizes send no event)
+PILL_MS = 50           # the pill's ends: Waybar resizes it with no event we can afford
+PILL_SLOW_MS = 100     # an ends read slower than this = Waybar is stuck: pause the watch
+PILL_BACKOFF_S = 2.0
+SAMPLE_S = 5.0         # fill colours (one grim for all monitors)
+NAMESPACE = "pill-fill"
+FADE_MS, FADE_STEPS = 150, 8      # the fill eases in after a settle
+SETTLE_AT = 0.8                   # ...starting at this share of Hyprland's animation
+WALL_MS = 1250                    # awww's "grow" transition (1 s, controlpanel) + a margin
+AWWW_CACHE = os.path.expanduser("~/.cache/awww")
+JUMP = 0.25                       # a sample this much lighter for every window = suspect
+SMOOTH = 2                        # gradient stops averaged over +-2 blocks (16 px each)
+BG_TOL = 0.06                     # a block this far (per channel) from the row's background = content
+EDGE_STEP = 0.04                  # a step this big (and 3x the local variation) stays a hard edge
+BG_SHARE = 0.25                   # ...if that background covers at least this share of the row
+EDGE_SEAL = 1.6                  # px stroke over the windows' anti-aliased corner edge
+DEBUG = bool(os.environ.get("PILL_FILL_DEBUG"))   # trace each refresh's decisions to stderr
+ATSPI_TIMEOUT_MS = 400            # a hung Waybar must not freeze us (D-Bus default ~25 s)
+FIND_MAX_S = 10.0                 # a Waybar missing from the a11y bus: longest wait between looks
+MISSING_WARN_S = 10.0             # ... and how long before the journal is told
+WAYBAR_CONFIG = os.path.expanduser("~/.config/waybar/config.jsonc")
+FOOT_INI = os.path.expanduser("~/.config/foot/foot.ini")
+FEATHER = 4                       # px: the tinted fill's opaque seam band fades into it
+FIT_SPREAD = 0.12                 # fit_alpha: estimates this spread (IQR) = unreliable
+FIT_BLOCK = 0.08                  # ...one block's channels this far apart = not tint-over-wallpaper
+FIT_STEP = 0.1                    # the measured alpha factor moves at most this per sample
+FIT_RANGE = (0.6, 1.25)           # a fitted / configured ratio outside this is ignored, not clamped
+TINT_MAX = 0.97                   # drawn tint alpha cap: fit_alpha needs some see-through
+# which windows get a fill (Settings > Waybar > Windows beside the pill > Fill under, 2026-12-10):
+# {"windows": "all" | "apps" | "terminals"}. PILL_FILL_STATE = test sandbox.
+STATE_FILE = (os.environ.get("PILL_FILL_STATE")
+              or os.path.expanduser("~/.local/state/pill-fill/state.json"))
+FILL_FOR = ("all", "apps", "terminals")
+# window classes (lower case) that count as terminals; only foot is installed today
+TERMINALS = {"foot", "footclient", "kitty", "alacritty", "org.wezfurlong.wezterm",
+             "com.mitchellh.ghostty", "xterm", "uxterm", "st", "st-256color", "konsole",
+             "org.kde.konsole", "org.gnome.terminal", "gnome-terminal-server", "org.gnome.console",
+             "org.gnome.ptyxis", "xfce4-terminal", "terminator", "com.gexperts.tilix", "rio",
+             "wezterm", "ghostty", "urxvt"}
+
+
+# ------------------------------------------------------------------------------------------- #
+# pure geometry                                                                                #
+# ------------------------------------------------------------------------------------------- #
+def mon_size(m):
+    """(width, height) in layout px: Hyprland reports pixels; scale and a 90/270 transform
+    change them (windows, layers and grim all use layout px)."""
+    sc = m.get("scale") or 1
+    w, h = round(m["width"] / sc), round(m["height"] / sc)    # ints: grim rejects "3840.0x1"
+    return (h, w) if int(m.get("transform", 0)) % 2 else (w, h)
+
+
+def floating_cuts(clients, mon, ws_ids, top, edge="bottom"):
+    """Rects (x0, y0, x1, y1) of the floating / pinned windows shown on this monitor that reach
+    below `top` (global px; edge "top": above it): the fill is erased there, so it never paints
+    over them."""
+    out = []
+    for c in clients or []:
+        try:
+            if c.get("monitor") != mon["id"] or not c.get("mapped", True) or c.get("hidden"):
+                continue
+            if not (c.get("floating") or c.get("pinned")):
+                continue
+            if c["workspace"]["id"] not in ws_ids and not c.get("pinned"):
+                continue
+            x, y = c["at"]
+            w, h = c["size"]
+            if (y < top) if edge == "top" else (y + h > top):
+                out.append((x, y, x + w, y + h))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def bottom_row(clients, mon, ws_ids, edge="bottom"):
+    """The tiled windows on this monitor's shown workspace(s) whose bottom is the lowest one
+    (edge "top": whose top is the highest one, 2026-12-12):
+    [(x0, top, x1, bottom, address)]. Hyprland's `fullscreen` is a state: 2 (bit 2) = real
+    fullscreen -> covers the bar, nothing to draw; 1 = maximised -> it covers the other tiled
+    windows, so it is the only one."""
+    tiled, maxed = [], []
+    for c in clients or []:
+        try:
+            if c.get("monitor") != mon["id"] or c["workspace"]["id"] not in ws_ids:
+                continue
+            fs = int(c.get("fullscreen", 0))
+            if fs & 2:
+                return []
+            if c.get("floating") or not c.get("mapped", True) or c.get("hidden"):
+                continue
+            x, y = c["at"]
+            w, h = c["size"]
+            (maxed if fs & 1 else tiled).append((x, y, x + w, y + h, c.get("address")))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if maxed:
+        tiled = maxed[-1:]
+    if not tiled:
+        return []
+    if edge == "top":
+        high = min(t[1] for t in tiled)
+        return sorted(t for t in tiled if t[1] <= high + 2)
+    low = max(t[3] for t in tiled)
+    return sorted(t for t in tiled if t[3] >= low - 2)
+
+
+def is_terminal(klass):
+    return (klass or "").lower() in TERMINALS
+
+
+def fill_wanted(klass, mode):
+    """Does a window of this class get a fill under `mode` (FILL_FOR)? Unknown mode = all."""
+    if mode == "apps":
+        return not is_terminal(klass)
+    if mode == "terminals":
+        return is_terminal(klass)
+    return True
+
+
+_FOR = {"key": None, "mode": "all"}
+
+
+def fill_for():
+    """The Fill under choice from STATE_FILE; re-read only when it changes (one stat per poll).
+    Keyed on inode + mtime + size: Settings first creates the file as "{}", then os.replace()s
+    the real one, and both can land on the same coarse mtime. No file = all; a file that can't
+    be read or parsed keeps the last good choice and is tried again next poll."""
+    try:
+        st = os.stat(STATE_FILE)
+    except OSError:
+        _FOR["key"], _FOR["mode"] = None, "all"
+        return "all"
+    key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if key != _FOR["key"]:
+        import json
+        try:
+            with open(STATE_FILE, encoding="utf-8") as fh:
+                v = json.load(fh).get("windows", "all")
+        except (OSError, ValueError, AttributeError):
+            return _FOR["mode"]
+        _FOR["key"], _FOR["mode"] = key, v if v in FILL_FOR else "all"
+    return _FOR["mode"]
+
+
+def shapes(wins, pill, mon_bottom, o):
+    """One shape per bottom-row window. wins: [(x0, top, x1, b, active)] in surface px; pill:
+    (x0, y0, x1, y1, r) or None; mon_bottom: the screen's bottom edge; o: R (rounding),
+    B (border), gap (gaps_out). Each shape: ext = (x0 - B, b - R, x1 + B, mon_bottom - gap),
+    content = the window's rounded bottom (x0, b - R, x1, b) that must stay EMPTY, hole = the
+    pill grown by gap (also empty), active. The hole is a NOTCH (2026-12-10, user's call): its
+    top corners curve over the pill's ends, then its sides go straight down past the screen
+    edge -- a stadium hole curved back in under the pill's round ends."""
+    R, B, gap = o["R"], o["B"], o["gap"]
+    out = []
+    for x0, _top, x1, b, active in wins:
+        ext = (x0 - B, b - R, x1 + B, mon_bottom - gap)
+        if ext[3] <= b:
+            continue
+        hole = None
+        if pill:
+            px0, py0, px1, py1, pr = pill
+            hole = (px0 - gap, py0 - gap, px1 + gap, mon_bottom + R, pr + gap)
+        out.append({"ext": ext, "content": (x0, b - R, x1, b), "hole": hole, "active": active})
+    return out
+
+
+def bar_at_top(bar, m):
+    """Is Waybar's surface bar (x, y, w, h) in the top half of monitor m? The layer's real
+    place, checked against the config: bar-position.sh rewrites config.jsonc ~0.4 s before the
+    old bar is killed, and in between the config says one edge while the bar is on the other."""
+    return bar[1] + bar[3] / 2 < m["y"] + mon_size(m)[1] / 2
+
+
+def mirror_y(y0, y1, H):
+    """A vertical span (y0, y1) in a surface H px tall, mirrored (y -> H - y), still y0 < y1.
+    Bar on top (2026-12-12): plans are made in mirrored coordinates, so shapes() and
+    draw_shapes() stay bottom-edge code, and _draw flips the cairo context back."""
+    return H - y1, H - y0
+
+
+def _rrect(cr, x0, y0, x1, y1, rtop, rbot):
+    """A rectangle path with top corners rtop and bottom corners rbot. Each radius fits the
+    width; together they fit the height (scaled down only if rtop + rbot exceeds it). Clamping
+    each to HALF the height (until 2026-12-10) cut the 11 px-tall content strip's corners to
+    5.5 px, so the windows' real 11 px corner arcs showed above the fill."""
+    w, h = max(0.0, x1 - x0), max(0.0, y1 - y0)
+    rtop = max(0.0, min(rtop, w / 2))
+    rbot = max(0.0, min(rbot, w / 2))
+    if rtop + rbot > h > 0:
+        k = h / (rtop + rbot)
+        rtop, rbot = rtop * k, rbot * k
+    cr.new_sub_path()
+    cr.arc(x1 - rtop, y0 + rtop, rtop, -math.pi / 2, 0)
+    cr.arc(x1 - rbot, y1 - rbot, rbot, 0, math.pi / 2)
+    cr.arc(x0 + rbot, y1 - rbot, rbot, math.pi / 2, math.pi)
+    cr.arc(x0 + rtop, y0 + rtop, rtop, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def _fill_spec(col):
+    """A shape's colour as (kind, data, band, seam, ends). kind "solid": data (r, g, b);
+    "grad": data ((x, (r, g, b)), ...) along x; "tint": data (r, g, b, a), a see-through app's
+    tint on a layer Hyprland blurs, with an opaque `band` gradient over its top `seam` px.
+    ends: (left, right) corner-notch colours or None. Plain (r, g, b) and stop tuples are
+    accepted too. None for nothing to draw."""
+    if not col:
+        return None
+    if col[0] in ("solid", "grad", "tint"):
+        return tuple(col) + (None,) * (5 - len(col))
+    if isinstance(col[0], tuple):
+        return ("grad", col, None, 0, None)
+    return ("solid", tuple(col[:3]), None, 0, None)
+
+
+def draw_shapes(cr, shp, o, colours, border_on, border_off, cuts=()):
+    """Paint shapes() output. colours: per shape, see _fill_spec. cuts: floating windows'
+    rects (surface px), erased afterwards.
+    Fill = ext minus content minus hole (even-odd inside a clip to ext). Border = ext's outline
+    and the hole's outline, stroked 2 B wide but clipped to the filled region, so the visible
+    B px lie where Hyprland draws a window border: just outside the content."""
+    import cairo
+    R, B = o["R"], o["B"]
+    for s, col in zip(shp, colours):
+        spec = _fill_spec(col)
+        if spec is None:
+            continue
+        kind, data, band, seam_px, ends = spec
+        ex0, ey0, ex1, ey1 = s["ext"]
+        cx0, cy0, cx1, cy1 = s["content"]
+
+        def grad(stops):                                # PAD: the ends keep the end stops
+            g = cairo.LinearGradient(ex0, 0, ex1, 0)
+            span = max(1.0, ex1 - ex0)
+            for x, c in stops:
+                g.add_color_stop_rgb(min(1.0, max(0.0, (x - ex0) / span)), *c)
+            return g
+
+        cr.save()
+        _rrect(cr, ex0, ey0, ex1, ey1, 0, R + B)
+        cr.clip()
+        cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+        _rrect(cr, ex0, ey0, ex1, ey1, 0, R + B)
+        _rrect(cr, cx0, cy0, cx1, cy1, 0, R)
+        if s["hole"]:
+            _rrect(cr, *s["hole"][:4], s["hole"][4], 0)
+        path = cr.copy_path()
+        body = None                                     # the opaque body's pattern, if any
+        if kind == "tint":
+            cr.set_source_rgba(*data)
+        else:
+            body = grad(data) if kind == "grad" else cairo.SolidPattern(*data)
+            cr.set_source(body)
+        cr.fill()
+
+        def paint_in(x0, y0, x1, y1, source, mask=None):
+            """Replace the fill inside this rect (and the fill's own shape) with source."""
+            cr.save()
+            cr.rectangle(x0, y0, x1 - x0, y1 - y0)
+            cr.clip()
+            cr.append_path(path)
+            cr.clip()
+            cr.set_operator(cairo.OPERATOR_SOURCE)
+            cr.set_source(source)
+            if mask is None:
+                cr.paint()
+            else:
+                cr.mask(mask)
+            cr.restore()
+
+        if kind == "tint" and band:
+            # THE SEAM BAND: under a see-through fill, Hyprland's bottom border and drop shadow
+            # showed as a dark line. Opaque, in the colour measured just below, over the top
+            # `seam` px, fading into the tint over FEATHER px.
+            body = grad(band)
+            fade = cairo.LinearGradient(0, cy1 + seam_px, 0, cy1 + seam_px + FEATHER)
+            fade.add_color_stop_rgba(0, 0, 0, 0, 1)
+            fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+            paint_in(ex0, ey0, ex1, cy1 + seam_px + FEATHER, body, fade)
+        # CORNER NOTCHES (outside the window's rounded corners, above its bottom edge): the
+        # window's own pixels beside them, so window + fill read as one square-cornered shape
+        notch = [None, None]
+        for side, c in enumerate(ends or (None, None)):
+            if c is not None:
+                notch[side] = cairo.SolidPattern(*c)
+                if side == 0:
+                    paint_in(ex0, ey0, cx0 + R, cy1, notch[0])
+                else:
+                    paint_in(cx1 - R, ey0, ex1, cy1, notch[1])
+        # SEAL THE CORNERS: the window's own anti-aliased corner edge (half window, half its
+        # shadow) met the fill exactly and read as a faint arc. A 1.6 px stroke along each
+        # content corner arc, in that corner's colour, covers that edge (< 1 px of the rim).
+        # Never on a bare tint: the stroke's outer half lies on the see-through fill, so it
+        # would draw the arc it is meant to hide, twice as dark.
+        cr.set_line_width(EDGE_SEAL)
+        for side, (ax, a0, a1) in enumerate(((cx0 + R, math.pi / 2, math.pi),
+                                             (cx1 - R, 0, math.pi / 2))):
+            src = notch[side] or body
+            if src is None:
+                continue
+            cr.set_source(src)
+            cr.new_path()
+            cr.arc(ax, cy1 - R, R, a0, a1)
+            cr.stroke()
+        # the filled region clips the border, so the strokes show only their inner half
+        cr.new_path()
+        cr.append_path(path)
+        cr.clip()
+        cr.set_source_rgba(*(border_on if s["active"] else border_off))
+        cr.set_line_width(2 * B)
+        _rrect(cr, ex0, ey0 - R - 2, ex1, ey1, 0, R + B)      # sides + bottom (top is off-clip)
+        if s["hole"]:
+            _rrect(cr, *s["hole"][:4], s["hole"][4], 0)
+        cr.stroke()
+        cr.restore()
+    # floating windows: erase the fill over them (their border + R rounding, so their corners
+    # aren't framed by our colour)
+    if cuts:
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        for x0, y0, x1, y1 in cuts:
+            _rrect(cr, x0 - B, y0 - B, x1 + B, y1 + B, R + B, R + B)
+        cr.fill()
+        cr.restore()
+
+
+def _dominant(px):
+    """(colour, count): the most common 6-bit bucket of px [(r, g, b) bytes], averaged within
+    the bucket (0-1, rounded to 1/255: jitter would redraw on every sample), and its size."""
+    buckets = Counter((r >> 2, g >> 2, b >> 2) for r, g, b in px)
+    key, n = buckets.most_common(1)[0]
+    sel = [p for p in px if (p[0] >> 2, p[1] >> 2, p[2] >> 2) == key]
+    return tuple(round(sum(p[i] for p in sel) / len(sel)) / 255 for i in range(3)), n
+
+
+def common_colour(row, x0, x1):
+    """The most common colour in row[x0:x1] (see _dominant); None if the span is empty."""
+    px = row[max(0, int(x0)):max(0, int(x1))]
+    return _dominant(px)[0] if px else None
+
+
+def corner_colours(row, x0, x1):
+    """(left, right): the window's own colour beside its two bottom corners, row[x0:x1] being
+    its second-last content row (the 11 px corner leaves its first 6 px). The corner notches
+    are painted in these, apart from the fill's body (2026-12-10): the body drops content unlike
+    the background (background_only), but a notch must match the pixels it touches."""
+    return (common_colour(row, x0 + 6, min(x1, x0 + 22)),
+            common_colour(row, max(x0, x1 - 22), x1 - 6))
+
+
+def colour_stops(row, x0, x1, block=16):
+    """((x, (r, g, b)), ...) along row[x0:x1]: each block's most common colour at the block's
+    centre. The fill is a left-to-right gradient through these (2026-12-10): windows are
+    translucent over the wallpaper's gradient, so their bottom row drifts in colour, and one
+    colour left the corner notches visibly darker or lighter than the pixels beside them."""
+    out = []
+    x = max(0, x0)
+    while x < x1:
+        e = min(x1, x + block)
+        c = common_colour(row, x, e)
+        if c:
+            out.append((x + (e - x) / 2, c))
+        x = e
+    return smooth_stops(background_only(tuple(out), row, x0, x1), row=row)
+
+
+def band_from_row(row, gx0):
+    """A first seam band for a see-through window, from its own last content row alone (row[0]
+    at global x gx0): the window's colour is what the fill should look like at the seam, and it
+    can be read before the fill is on screen. Replaced by the measured band once it shows."""
+    return tuple((x + gx0, c) for x, c in colour_stops(row, 6, len(row) - 6))
+
+
+def tint_band(pairs, xs, tint, a_now, a_use):
+    """Seam band stops ((global x, rgb), ...) for a tinted fill: per block, the fill as it will
+    look at alpha a_use -- a_use * tint + (1 - a_use) * the blurred wallpaper behind it, which
+    the fill row F (drawn at a_now) gives: bW = (F - a_now * tint) / (1 - a_now)."""
+    out = []
+    for (_c, f), x in zip(pairs, xs):
+        bw = f if a_now >= 0.98 else tuple((f[i] - a_now * tint[i]) / (1 - a_now)
+                                           for i in range(3))
+        out.append((x, tuple(round(max(0.0, min(1.0, a_use * tint[i] + (1 - a_use) * bw[i]))
+                                   * 255) / 255 for i in range(3))))
+    return smooth_stops(tuple(out))
+
+
+def background_only(stops, row, x0, x1, tol=BG_TOL, share=BG_SHARE):
+    """Blocks far from the row's own background become that background (2026-12-10). A
+    thumbnail or image on the last row (Floorp, YouTube) was copied straight down as a coloured
+    streak. Background = the most common 6-bit colour of the whole row, if it covers >= share
+    of it; otherwise (a full-width photo) the stops are kept as they are. tol is per channel,
+    0-1: wide enough for the slow drift a 95 %-opaque window shows of the wallpaper."""
+    px = row[max(0, x0):max(0, x1)]
+    if not stops or not px:
+        return stops
+    bg, n = _dominant(px)
+    if n < share * len(px):
+        return stops
+    return tuple((x, c if max(abs(c[i] - bg[i]) for i in range(3)) <= tol else bg)
+                 for x, c in stops)
+
+
+def _cdiff(a, b):
+    return max(abs(a[i] - b[i]) for i in range(3))
+
+
+def edges(stops, step=EDGE_STEP):
+    """Indices i where stops[i] -> stops[i + 1] is a REAL edge (a sidebar meeting a page): a step
+    of at least `step` that is 3x larger than the variation on either side of it. Texture seen
+    through a translucent window is noisy on both sides, so it is not split into hard edges."""
+    out = []
+    cs = [c for _x, c in stops]
+    for i in range(len(cs) - 1):
+        d = _cdiff(cs[i], cs[i + 1])
+        if d < step:
+            continue
+        near = [_cdiff(cs[j], cs[j + 1]) for j in (i - 1, i + 1) if 0 <= j < len(cs) - 1]
+        if all(d >= 3 * n for n in near):
+            out.append(i)
+    return out
+
+
+def _edge_x(row, xa, xb, ca, cb):
+    """The first pixel in [xa, xb) closer to cb than to ca: where the edge really is (blocks are
+    16 px, so a block-centred step would sit up to 8 px off the window's own edge)."""
+    if row:
+        for x in range(max(0, int(xa)), min(len(row), int(xb) + 1)):
+            p = tuple(v / 255 for v in row[x])
+            if _cdiff(p, cb) < _cdiff(p, ca):
+                return float(x)
+    return (xa + xb) / 2
+
+
+def smooth_stops(stops, k=SMOOTH, row=None):
+    """Average each stop with its k neighbours on each side WITHIN its run (between real edges,
+    see edges()), except the two END stops, which stay exact (the corner notches must match the
+    pixels beside them). A see-through window shows a textured wallpaper through its last row;
+    copied straight down that became vertical streaks, smoothed it reads as one even tone. A real
+    edge is kept HARD (two stops at the same x, at the pixel where the colour changes): smoothed
+    across, a dark sidebar faded into the page as a soft smear (2026-12-10)."""
+    n = len(stops)
+    if n <= 2 or k <= 0:
+        return stops
+    cut = set(edges(stops))
+    run_of, r = [], 0
+    for i in range(n):
+        run_of.append(r)
+        if i in cut:
+            r += 1
+    out = []
+    for i in range(n):
+        if i in (0, n - 1):
+            c = stops[i][1]
+        else:
+            win = [stops[j][1] for j in range(max(0, i - k), min(n, i + k + 1))
+                   if run_of[j] == run_of[i]]
+            c = tuple(round(sum(w[j] for w in win) / len(win) * 255) / 255 for j in range(3))
+        out.append((stops[i][0], c))
+        if i in cut:
+            e = _edge_x(row, stops[i][0], stops[i + 1][0], stops[i][1], stops[i + 1][1])
+            out.append((e, c))
+            out.append((e, None))                    # filled in below: next run's first colour
+    res = []
+    for i, (x, c) in enumerate(out):
+        if c is None:
+            c = out[i + 1][1]
+        res.append((x, c))
+    return tuple(res)
+
+
+def foot_tint(text):
+    """foot's own background as ((r, g, b) 0-1, alpha) from foot.ini text, or None if opaque.
+    [colors-dark] (foot >= 1.20), else [colors]; [colors-light] with initial-color-theme=light.
+    foot's defaults are 242424 and alpha 1. A theme toggled at runtime (SIGUSR1/2) can't be
+    seen from here."""
+    bg, alpha = "242424", 1.0
+    main = re.split(r"(?m)^\[", text, maxsplit=1)[0]
+    light = re.search(r"(?m)^\s*initial-color-theme\s*=\s*light\s*$", main)
+    for name in (("colors-light",) if light else ("colors-dark", "colors")):
+        sect = re.search(rf"(?ms)^\[{name}\][^\n]*\n(.*?)(?=^\[|\Z)", text)
+        if sect:
+            for k, v in re.findall(r"(?m)^\s*(background|alpha)\s*=\s*([0-9a-fA-F.]+)\s*$",
+                                   sect.group(1)):
+                try:
+                    if k == "alpha":
+                        alpha = max(0.0, min(1.0, float(v)))
+                    elif len(v) == 6:
+                        int(v, 16)
+                        bg = v
+                except ValueError:
+                    pass
+            break
+    if alpha >= 0.999:
+        return None
+    return tuple(int(bg[i:i + 2], 16) / 255 for i in (0, 2, 4)), alpha
+
+
+_TINTS = {"mtime": False, "foot": None}
+
+
+def app_tints():
+    """{window class: ((r, g, b), alpha)} for apps that are SEE-THROUGH by their own config.
+    Their fill is that tint at that alpha on a blurred layer (2026-12-10), like the window
+    itself; a grim sample of one row, stretched down, read as a smeared band over a detailed
+    wallpaper. Read again when foot.ini changes (Settings > Terminal writes it)."""
+    try:
+        mt = os.stat(FOOT_INI).st_mtime
+    except OSError:
+        mt = None
+    if mt != _TINTS["mtime"]:
+        _TINTS["mtime"] = mt
+        try:
+            with open(FOOT_INI, encoding="utf-8", errors="replace") as f:
+                _TINTS["foot"] = foot_tint(f.read())
+        except OSError:
+            _TINTS["foot"] = None
+    t = _TINTS["foot"]
+    return {"foot": t, "footclient": t} if t else {}
+
+
+def window_opacity(addr, active, o):
+    """Hyprland's opacity for this window (windowrule `opacity`, x the decoration option unless
+    the rule overrides it); 1.0 if IPC fails."""
+    key = "opacity" if active else "opacity_inactive"
+    try:
+        v = float((Z.ipc(f"j/getprop address:{addr} {key}") or {}).get(key, 1.0))
+        over = (Z.ipc(f"j/getprop address:{addr} {key}_override") or {}).get(f"{key}_override")
+    except (TypeError, ValueError):
+        return 1.0
+    if not over:
+        v *= o["op_on" if active else "op_off"]
+    return max(0.0, min(1.0, v))
+
+
+def stops_luma(stops):
+    return sum(_luma(c) for _x, c in stops) / len(stops) if stops else 0.0
+
+
+def row_covered(layers, y, spans):
+    """Another layer (slurp's dimmer, the Quick Settings card, rofi, a picker) over screen row y
+    inside one of the window spans [(x0, x1)]: its pixels aren't the window's, so don't sample.
+    layers = Hyprland's j/layers; unreadable counts as covered."""
+    try:
+        for mon in (layers or {}).values():
+            for lvl, lv in mon.get("levels", {}).items():
+                if int(lvl) < 2:
+                    continue
+                for ls in lv:
+                    if ls.get("namespace") in (NAMESPACE, "waybar"):
+                        continue
+                    lx, ly, lw, lh = ls["x"], ls["y"], ls["w"], ls["h"]
+                    if ly <= y < ly + lh and any(lx < x1 and x0 < lx + lw for x0, x1 in spans):
+                        return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return True
+    return False
+
+
+def _luma(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def parse_argb(spec, default):
+    """First colour of a Hyprland border option ("85ffffff 85ffffff 45deg") -> (r, g, b, a)."""
+    try:
+        h = spec.split()[0]
+        a, r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4, 6))
+        return (r, g, b, a)
+    except (AttributeError, IndexError, ValueError):
+        return default
+
+
+# ------------------------------------------------------------------------------------------- #
+# live inputs                                                                                  #
+# ------------------------------------------------------------------------------------------- #
+def _opt(name):
+    d = Z.ipc(f"j/getoption {name}") or {}
+    return d
+
+
+def options(top=False):
+    """Hyprland's look options. top: the bar is on the top edge, so the gap is gaps_out's top
+    value and the seam counts a shadow offset upward (2026-12-12)."""
+    def num(n, dflt):
+        d = _opt(n)
+        if "int" in d:
+            return int(d["int"])
+        try:     # gaps: "5 5 5 5" = top right bottom left -> the bar's edge
+            return int(str(d.get("custom", "")).split()[0 if top else 2])
+        except (IndexError, ValueError):
+            return dflt
+
+    def seam():
+        """px below a window's content that Hyprland draws on: its border and its shadow. The
+        tinted fill is see-through, so it can't hide them; an opaque band does (2026-12-10)."""
+        reach = num("general:border_size", 1)
+        if num("decoration:shadow:enabled", 1):
+            reach += num("decoration:shadow:range", 4)
+            try:
+                dy = int(float((_opt("decoration:shadow:offset").get("vec2") or [0, 0])[1]))
+                reach += max(0, -dy if top else dy)
+            except (IndexError, TypeError, ValueError):
+                pass
+        return reach + 1
+
+    def flt(n, dflt):
+        try:
+            return float(_opt(n).get("float", dflt))
+        except (TypeError, ValueError):
+            return dflt
+    anim = Z.ipc("j/animations") or [[]]
+    speeds = [a.get("speed", 0) for a in (anim[0] if anim else [])
+              if a.get("name") in ("global", "windows", "workspaces") and a.get("enabled", True)]
+    return {"R": num("decoration:rounding", 11), "B": num("general:border_size", 1),
+            "gap": num("general:gaps_out", 5),
+            "on": parse_argb(_opt("general:col.active_border").get("custom"), (1, 1, 1, .52)),
+            "off": parse_argb(_opt("general:col.inactive_border").get("custom"),
+                              (.4, .45, .55, .4)),
+            "seam": seam(),
+            "op_on": flt("decoration:active_opacity", 1.0),
+            "op_off": flt("decoration:inactive_opacity", 1.0),
+            # the fade starts at SETTLE_AT of the animation: on Hyprland's default curve the
+            # windows are 99.5 % there (~10 px of a 1920 px slide), and the 150 ms fade hides
+            # the rest. Waiting the whole animation + 100 ms left the corners bare for ~1 s
+            # on every workspace switch (2026-12-10).
+            "settle_ms": (int(min(1500, max(200, max(speeds or [8]) * 100 * SETTLE_AT)))
+                          if num("animations:enabled", 1) else 60)}
+
+
+_POS = {"mtime": None, "top": False}
+
+
+def bar_on_top():
+    """Waybar's config.jsonc is the bar-edge state (bar-position.sh); re-read only when it
+    changes -- parsing it every poll cost 3 ms."""
+    try:
+        m = os.stat(WAYBAR_CONFIG).st_mtime_ns
+        if m != _POS["mtime"]:
+            import _panel                                    # its own bar_position() reader
+            _POS["mtime"], _POS["top"] = m, _panel.bar_position() == "top"
+    except Exception:                                        # noqa: BLE001
+        pass             # keep the last known edge: a flip would rebuild every surface twice
+    return _POS["top"]
+
+
+def waybar_layers(layers):
+    """({monitor name: (x, y, w, h)} of Waybar's surfaces while SHOWN (level >= 2), its pid).
+    layers = Hyprland's j/layers."""
+    out, pid = {}, None
+    try:
+        for name, mon in (layers or {}).items():
+            for lvl, lv in mon.get("levels", {}).items():
+                if int(lvl) < 2:
+                    continue
+                for ls in lv:
+                    if ls.get("namespace") == "waybar":
+                        out[name] = (ls["x"], ls["y"], ls["w"], ls["h"])
+                        pid = ls.get("pid", pid)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}, None
+    return out, pid
+
+
+def match_frames(frame_ws, monitors, workspaces):
+    """Which Waybar frame belongs to which monitor: {monitor name: frame index}. frame_ws =
+    [set of workspace-button names] per frame (each bar shows its own monitor's workspaces);
+    workspaces = Hyprland's j/workspaces. A frame claims the monitor that owns its buttons;
+    frames that tell nothing (no buttons) fall back to monitor-id order."""
+    owner = {w.get("name"): w.get("monitor") for w in workspaces or []}
+    out, used = {}, set()
+    for i, names in enumerate(frame_ws):
+        mons = {owner.get(n) for n in names} - {None}
+        if len(mons) == 1:
+            mon = mons.pop()
+            if mon not in out:
+                out[mon] = i
+                used.add(i)
+    rest = [i for i in range(len(frame_ws)) if i not in used]
+    for m in sorted(monitors, key=lambda m: m["id"]):
+        if m["name"] not in out and rest:
+            out[m["name"]] = rest.pop(0)
+    return out
+
+
+class PillReader:
+    """The pill's ends per Waybar bar, over AT-SPI. Pill look only: frame > box > [left zone,
+    centre, right zone]; left zone = [spacer-l, island-l], right zone = [island-r, spacer-r];
+    the three island pieces must touch, or the structure isn't the pill's -> None for that
+    frame. The walk is cached until Waybar's pid changes (a restart, a new look)."""
+
+    def __init__(self):
+        self.app, self.parts, self.pid, self.key = None, None, None, None
+        # Waybar not on the accessibility bus (2026-12-12): its AT-SPI bridge registers once, at
+        # start. When the bus broker kicked everyone (a UID 'bytes' quota overflow), a Waybar
+        # started mid-storm never registered, and the fill silently vanished until a Waybar
+        # restart. Searching the bus costs ~12 ms, so a missing Waybar is looked for at growing
+        # intervals (1 -> 10 s, reset by a new pid), and reported once after MISSING_WARN_S.
+        self.find_at, self.find_wait, self.missing_since, self.warned = 0.0, 0.0, None, None
+        # this process's own link to the bus can die too (2026-12-13): see qs_zone.A11yLink.
+        # relink = True tells the Overlay to exit 1 so systemd restarts us with a new link
+        self.link, self.relink = Z.A11yLink("pill-fill"), False
+        try:
+            import gi
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
+            self.A = Atspi
+        except (ImportError, ValueError):
+            self.A = None
+            return
+        try:                                     # optional: only bounds a hung Waybar
+            Atspi.set_timeout(ATSPI_TIMEOUT_MS, 2 * ATSPI_TIMEOUT_MS)
+        except (AttributeError, TypeError):
+            pass
+
+    def _find(self):
+        d = self.A.get_desktop(0)
+        for i in range(d.get_child_count()):
+            a = d.get_child_at_index(i)
+            if a is not None and a.get_name() == "waybar":
+                return a
+        return None
+
+    def _walk(self):
+        """[(island-l, island-r, {workspace-button names}) or None] per frame. Walking the tree
+        is one D-Bus round trip per step (~14 ms), so it is done once and the objects are kept;
+        each poll then asks only their extents. A frame that isn't the pill's is None, cached
+        too (the Islands / Classic looks cost nothing per poll)."""
+        W = self.A.CoordType.WINDOW
+        out = []
+        for i in range(self.app.get_child_count()):
+            try:
+                zones = self.app.get_child_at_index(i).get_child_at_index(0)
+                left, centre, right = (zones.get_child_at_index(k) for k in (0, 1, 2))
+                il, cc, ir = left.get_child_at_index(1), centre.get_child_at_index(0), \
+                    right.get_child_at_index(0)
+                a, c, r = (x.get_extents(W) for x in (il, cc, ir))
+                if abs(a.x + a.width - c.x) > 1 or abs(c.x + c.width - r.x) > 1:
+                    out.append(None)
+                    continue
+                # island-l > filler > workspaces panel > filler > the buttons (named "1", "dash")
+                ws = il.get_child_at_index(0).get_child_at_index(0).get_child_at_index(0)
+                names = {ws.get_child_at_index(j).get_name()
+                         for j in range(ws.get_child_count())} - {""}
+                out.append((il, ir, names))
+            except Exception:                                # noqa: BLE001 (not the pill's)
+                out.append(None)
+        return out
+
+    def ends(self, waybar_pid, ws_key=None):
+        """[((x0, x1), {workspace names}) or None] per frame, or [] if unreadable. ws_key: the
+        workspaces and their monitors -- when it changes the buttons changed, so walk again
+        (the names map frames to monitors)."""
+        if self.A is None or waybar_pid is None:
+            return []
+        if waybar_pid != self.pid:                           # Waybar restarted: find it again
+            self.app, self.parts, self.pid = None, None, waybar_pid
+            self.find_at, self.find_wait, self.missing_since = 0.0, 0.0, None
+        if ws_key != self.key:
+            self.parts, self.key = None, ws_key
+        now = time.monotonic()
+        if self.app is None and now < self.find_at:
+            return []                                        # missing: not looked for yet
+        found = False
+        for _attempt in (0, 1):
+            try:
+                if self.app is None:
+                    self.app = self._find()
+                    self.parts = None
+                if self.app is None:
+                    break                                    # not on the bus: _missing below
+                # found: back to normal; a later loss (same pid) is reported again
+                found = True
+                self.find_wait, self.missing_since, self.warned = 0.0, None, None
+                self.link.reset()
+                if self.parts is None:
+                    self.parts = self._walk()
+                W = self.A.CoordType.WINDOW
+                out = []
+                for p in self.parts:
+                    if p is None:
+                        out.append(None)
+                        continue
+                    a, r = p[0].get_extents(W), p[1].get_extents(W)
+                    if a.width <= 0 or r.width <= 0:         # gone (Waybar restarting)
+                        raise RuntimeError("stale")
+                    out.append(((a.x, r.x + r.width), p[2]))
+                return out
+            except Exception:                                # noqa: BLE001 (Waybar restarted)
+                self.app, self.parts = None, None
+        # not found, or every attempt raised (the bus or its registry down: each call can block
+        # ATSPI_TIMEOUT_MS) -- either way, back off and report it
+        self._missing(now, waybar_pid, found)
+        return []
+
+    def _missing(self, now, pid, found=False):
+        """Waybar's layer is up (we have its pid) but it can't be read over the accessibility
+        bus (not registered there, or every call fails): look again later (1, 2, 4, 8, 10 s),
+        and say so once per loss, at the first look after MISSING_WARN_S (~15 s with the
+        backoff). Not found at all, though a fresh connection sees it registered: our own link
+        is dead (A11yLink) -> relink."""
+        self.find_wait = min(FIND_MAX_S, max(1.0, self.find_wait * 2))
+        self.find_at = now + self.find_wait
+        if not found and not self.relink and self.link.lost({pid}, now):
+            self.relink = True
+            print(f"[pill-fill] Waybar (pid {pid}) is on the accessibility bus but this process's "
+                  f"link to the bus is gone (dropped by the bus); restarting",
+                  file=sys.stderr, flush=True)
+            return
+        if self.missing_since is None:
+            self.missing_since = now
+        if now - self.missing_since >= MISSING_WARN_S and self.warned != pid:
+            self.warned = pid
+            print(f"[pill-fill] Waybar (pid {pid}) can't be read over the accessibility bus "
+                  f"(not registered there, or not answering), so the pill's ends are unknown "
+                  f"and nothing is drawn. Restart Waybar: killall waybar; hyprctl dispatch exec "
+                  f"waybar", file=sys.stderr, flush=True)
+
+
+def grim_rows(x, y, w, h=1, keep=None):
+    """[[(r, g, b)] per row] of a screen rect (global logical px), or None. keep: the row
+    indexes to return (e.g. (0, -1)), in that order; default all. Without LD_PRELOAD."""
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    try:
+        r = subprocess.run(["grim", "-g", f"{int(x)},{int(y)} {int(w)}x{int(h)}", "-t", "ppm",
+                            "-"], capture_output=True, timeout=2, env=env)
+        data = r.stdout
+        # P6\n<w> <h>\n255\n<bytes>
+        parts = data.split(b"\n", 3)
+        if r.returncode or len(parts) < 4 or parts[0] != b"P6":
+            return None
+        width, height = (int(v) for v in parts[1].split()[:2])
+        raw = parts[3]
+        if height != int(h) or len(raw) < width * height * 3:
+            return None
+        rows = []
+        for j in (range(height) if keep is None else keep):
+            seg = raw[(j % height) * width * 3:((j % height) + 1) * width * 3]
+            rows.append(list(zip(seg[0::3], seg[1::3], seg[2::3])))
+        return rows
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def grim_row(x, y, w):
+    """[(r, g, b)] of one screen row, or None."""
+    rows = grim_rows(x, y, w, 1)
+    return rows[0] if rows else None
+
+
+def mean_colour(row, x0, x1):
+    """Mean (r, g, b) 0-1 of row[x0:x1], or None (texture averages out; for the tinted fill)."""
+    px = row[max(0, int(x0)):max(0, int(x1))]
+    if not px:
+        return None
+    return tuple(sum(p[i] for p in px) / len(px) / 255 for i in range(3))
+
+
+def fit_alpha(pairs, tint, a_now):
+    """The alpha at which the fill would look like the window (2026-12-10). pairs: [(window
+    colour, fill colour)] per block, 0-1, sampled just above and just below the window's edge
+    while the fill is drawn as `tint` at alpha `a_now` over its blurred wallpaper. Per channel:
+    the wallpaper behind = (F - a t) / (1 - a); the alpha that turns it into the window's colour
+    = (C - bW) / (t - bW). The median over every reliable channel (|t - bW| >= 0.1), or None.
+    foot's gamma-correct blending renders its 0.75 alpha as ~0.66, so the config alone is off."""
+    if not pairs or a_now >= 0.98:
+        return None
+    est = []
+    for c, f in pairs:
+        blk = []
+        for i in range(3):
+            bw = (f[i] - a_now * tint[i]) / (1 - a_now)
+            if abs(tint[i] - bw) >= 0.1:
+                blk.append((c[i] - bw) / (tint[i] - bw))
+        # one pixel has ONE alpha: channels that disagree mean the window's row isn't the tint
+        # over the wallpaper there (text, an image, a TUI's own background) -- skip that block
+        if blk and max(blk) - min(blk) <= FIT_BLOCK:
+            est.append(sum(blk) / len(blk))
+    if len(est) < 3:
+        return None
+    est.sort()
+    q1, q3 = est[len(est) // 4], est[(3 * len(est)) // 4]
+    if q3 - q1 > FIT_SPREAD:          # the rows disagree (a wallpaper mid-transition): no fit
+        return None
+    return est[len(est) // 2]
+
+
+# ------------------------------------------------------------------------------------------- #
+# the overlay                                                                                  #
+# ------------------------------------------------------------------------------------------- #
+def run():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    import cairo
+    from gi.repository import Gtk, Gdk, GLib, Gtk4LayerShell as LS
+
+    class Overlay:
+        def __init__(self, app):
+            self.app = app
+            self.top = bar_on_top()     # the bar's edge: the surfaces anchor to it (rebuild)
+            self.o = options(self.top)
+            self.pills = PillReader()
+            self.surfaces = {}          # monitor name -> dict(win, area, state)
+            self.colours = {}           # window address -> ((global x, (r, g, b)), ...)
+            self.alpha_k = {}           # see-through class -> measured / configured alpha
+            self.band = {}              # tinted window address -> seam band stops (global x)
+            self.tint_at = {}           # tinted window -> (rgba drawn, since when, alpha before k)
+            self.fits = {}              # class -> [fitted / configured alpha] of this sample
+            self.notch = {}             # window address -> (left, right) corner-notch colours
+            self.pending = []           # tinted windows measured this sample (_finish_tinted)
+            self.op_cache = {}          # (address, active) -> (Hyprland opacity, when read)
+            self.last_sample = 0.0
+            self.jumped = None          # a whole-row jump seen once (see _sample)
+            self.wall_until = 0.0       # a wallpaper transition runs: don't sample
+            self.trust_until = 0.0      # after a wallpaper change a big jump is real
+            self.remeasured = 0.0       # last re-measure scheduled by a tint change
+            self.failed = False         # the event socket closed: exit 1, systemd restarts us
+            # the pill watch (2026-12-12): what the last refresh read, to spot a resize
+            self.pill_pid, self.pill_key, self.last_ends = None, None, None
+            self.pill_pause = 0.0       # Waybar answered slowly: no watch until then
+            css = Gtk.CssProvider()
+            css.load_from_string("window.pill-fill, window.pill-fill > * { background: none; }")
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.rebuild()
+            self._events()
+            self._watch_wallpaper()
+            GLib.timeout_add(POLL_MS, self._tick)
+            GLib.timeout_add(PILL_MS, self._watch_pill)
+
+        def safe(self, fn, *a, **kw):
+            """Every GLib callback goes through this: an exception there (a malformed IPC reply)
+            would otherwise remove the timer / watch for good and freeze the fill silently."""
+            try:
+                fn(*a, **kw)
+            except Exception:                            # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+
+        def later(self, ms, fn, *a, **kw):
+            GLib.timeout_add(ms, lambda: (self.safe(fn, *a, **kw), False)[1])
+
+        # -- surfaces --
+        def rebuild(self):
+            for s in self.surfaces.values():
+                s["fade"] += 1                           # stop its fade
+                if s["settle_src"]:                      # and its pending redraw
+                    GLib.source_remove(s["settle_src"])
+                    s["settle_src"] = 0
+                s["win"].destroy()
+            self.surfaces = {}
+            gmons = {m.get_connector(): m for m in Gdk.Display.get_default().get_monitors()}
+            for m in Z.ipc("j/monitors") or []:
+                gm = gmons.get(m["name"])
+                if gm is None:
+                    continue
+                win = Gtk.Window(application=self.app)
+                win.add_css_class("pill-fill")
+                LS.init_for_window(win)
+                LS.set_namespace(win, NAMESPACE)
+                LS.set_monitor(win, gm)
+                LS.set_layer(win, LS.Layer.TOP)
+                for e in (LS.Edge.TOP if self.top else LS.Edge.BOTTOM, LS.Edge.LEFT,
+                          LS.Edge.RIGHT):
+                    LS.set_anchor(win, e, True)
+                LS.set_exclusive_zone(win, -1)
+                LS.set_keyboard_mode(win, LS.KeyboardMode.NONE)
+                area = Gtk.DrawingArea()
+                win.set_child(area)
+                st = {"win": win, "area": area, "name": m["name"], "H": 0, "draw": None,
+                      "sig": "init", "settle": 0.0, "settle_src": 0, "fade": 0}
+                area.set_draw_func(_draw, st)
+                win.connect("map", _passthrough)
+                self.surfaces[m["name"]] = st
+                self._size(st, m)
+                win.present()
+
+        def _size(self, st, m):
+            H = int(m["reserved"][1 if self.top else 3]) + self.o["gap"] + self.o["R"] + 4
+            if H != st["H"]:
+                st["H"] = H
+                st["win"].set_default_size(-1, H)
+                st["area"].set_size_request(-1, H)
+
+        # -- state --
+        # Per monitor (2026-12-10): a LAYOUT SIGNATURE (shown workspace + the bottom-row windows'
+        # rects). Only a monitor whose signature changed is cleared and redrawn after the
+        # animation; the pointer crossing monitors (Hyprland then sends workspace / focusedmon)
+        # or a focus change keeps the fill. The pill's ends, the colours and the active border
+        # redraw at once -- they don't animate.
+        def refresh(self, sample=False):
+            now = time.monotonic()
+            mons = sorted(Z.ipc("j/monitors") or [], key=lambda m: m["id"])
+            if {m["name"] for m in mons} != set(self.surfaces):
+                self.rebuild()
+                return
+            on_top = bar_on_top()
+            if on_top != self.top:
+                # the bar moved edge (2026-12-12): new anchors, gap and seam; the colours were
+                # sampled from the windows' other edge, so they are dropped and sampled fresh
+                self.top = on_top
+                self.o = options(on_top)
+                for d in (self.colours, self.band, self.tint_at, self.notch):
+                    d.clear()
+                self.rebuild()
+                # not "init" (drawn at once): the windows re-tile for the new edge, so the first
+                # plan waits out the animation and fades in like any layout change
+                for st in self.surfaces.values():
+                    st["sig"] = None
+                self.later(100, self.refresh)
+                return
+            layers = Z.ipc("j/layers")
+            bars, pid = waybar_layers(layers)
+            wss = Z.ipc("j/workspaces") or []
+            ws_key = tuple(sorted((str(w.get("name")), str(w.get("monitor"))) for w in wss
+                                  if isinstance(w, dict)))
+            ends = self.pills.ends(pid, ws_key)
+            if self.pills.relink:                    # our a11y link is dead: restart (exit 1)
+                self.failed = True
+                self.app.quit()
+                return
+            self.pill_pid, self.pill_key, self.last_ends = pid, ws_key, ends
+            frame_of = match_frames([e[1] if e else set() for e in ends], mons, wss) if ends else {}
+            clients = Z.ipc("j/clients") or []
+            active = (Z.ipc("j/activewindow") or {}).get("address")
+            klass = {c.get("address"): c.get("class") for c in clients if isinstance(c, dict)}
+            app_tint = app_tints()
+            mode = fill_for()
+            tints = {}                                   # address -> (r, g, b, a)
+            plans = []
+            for m in mons:
+                st = self.surfaces[m["name"]]
+                self._size(st, m)
+                special = (m.get("specialWorkspace") or {}).get("id")
+                bar = bars.get(m["name"])
+                if bar and bar_at_top(bar, m) != on_top:
+                    bar = None                           # mid-move: the old bar is still up
+                fi = frame_of.get(m["name"])
+                end = ends[fi][0] if fi is not None and ends[fi] else None
+                ws = {m["activeWorkspace"]["id"]}
+                row, cuts = [], []
+                if bar and end and not special:
+                    # the row along the bar's edge is found among ALL windows, then the Fill
+                    # under choice leaves some out (they keep their own bare edge, nothing drawn)
+                    row = [r for r in bottom_row(clients, m, ws, "top" if on_top else "bottom")
+                           if fill_wanted(klass.get(r[4]), mode)]
+                    if row and on_top:
+                        cuts = floating_cuts(clients, m, ws, max(r[1] for r in row) + self.o["R"],
+                                             "top")
+                    elif row:
+                        cuts = floating_cuts(clients, m, ws, min(r[3] for r in row) - self.o["R"])
+                for r in row:
+                    t = app_tint.get(klass.get(r[4]))
+                    if t:
+                        nominal = t[1] * self._opacity(r[4], r[4] == active, now)
+                        # capped below 1: drawn opaque, the fit could never measure it again
+                        a = min(TINT_MAX, nominal * self.alpha_k.get(klass.get(r[4]), 1.0))
+                        tints[r[4]] = (*t[0], round(a, 3))
+                        prev = self.tint_at.get(r[4])
+                        if prev is None or (prev[0], prev[2]) != (tints[r[4]], nominal):
+                            if prev is not None and now - self.remeasured > 2.0:
+                                self.remeasured = now    # alpha / colour changed: re-measure
+                                self.later(400, self.refresh, sample=True)
+                            self.tint_at[r[4]] = (tints[r[4]], now, nominal)
+                sig = (m["activeWorkspace"]["id"], tuple(r[:4] for r in row)) if row else None
+                plans.append((st, m, bar, end, row, cuts, sig))
+                if DEBUG:
+                    print(f"[pill-fill] {m['name']}: bar={bool(bar)} end={end} top={on_top} "
+                          f"special={special} row={len(row)} cuts={len(cuts)} "
+                          f"settle={max(0.0, st['settle'] - now):.2f}s "
+                          f"drawn={st['draw'] is not None}",
+                          file=sys.stderr, flush=True)
+            due = now - self.last_sample >= SAMPLE_S
+            # sample="missing" (a layout just settled): only windows with nothing to draw yet;
+            # the full sample follows once the fill has faded in (the animation is over then).
+            # While a wallpaper transition runs nothing is sampled except what's missing.
+            only_new = sample == "missing" and not due
+            if (sample or due) and (only_new or now >= self.wall_until):
+                if DEBUG:
+                    print(f"[pill-fill] sample {'missing' if only_new else 'all'}",
+                          file=sys.stderr, flush=True)
+                # tinted (see-through) windows take no colour sample
+                rows = [(m, [r for r in row if r[4] not in tints
+                             and not (only_new and r[4] in self.colours)])
+                        for st, m, _b, _e, row, _c, _s in plans if row and st["settle"] <= now]
+                rows = [(m, row) for m, row in rows if row]
+                if rows:
+                    self._sample(rows, layers)
+                self.fits, self.pending = {}, []
+                for st, m, bar, end, row, cuts, _s in plans:
+                    trow = [r for r in row if r[4] in tints
+                            and not (only_new and r[4] in self.band)]
+                    if trow and st["settle"] <= now:
+                        self._sample_tinted(st, m, bar, end, trow, cuts, klass, layers, now)
+                self._finish_tinted()
+                if not only_new:
+                    self.last_sample = now
+                live = {c.get("address") for c in clients}
+                self.op_cache = {k: v for k, v in self.op_cache.items() if k[0] in live}
+                for d in (self.colours, self.band, self.tint_at, self.notch):  # closed windows
+                    for a in [a for a in d if a not in live]:
+                        del d[a]
+            # windows Fill under leaves out keep no colours: they aren't sampled while out, so
+            # on coming back in they'd fade in with stale ones; "missing" now samples them
+            for d in (self.colours, self.band, self.notch):
+                for a in [a for a in d if not fill_wanted(klass.get(a), mode)]:
+                    del d[a]
+            for st, m, bar, end, row, cuts, sig in plans:
+                if sig is None:                          # nothing to draw: clear at once
+                    st["sig"] = None
+                    self._set(st, None)
+                    continue
+                if sig != st["sig"]:
+                    first = st["sig"] == "init"
+                    st["sig"] = sig
+                    if not first:                        # windows are moving: wait them out
+                        st["settle"] = now + self.o["settle_ms"] / 1000
+                        self._set(st, None)
+                        if st["settle_src"]:             # one pending redraw per monitor
+                            GLib.source_remove(st["settle_src"])
+                        st["settle_src"] = GLib.timeout_add(self.o["settle_ms"] + 20,
+                                                            self._settled, st)
+                        continue
+                if st["settle"] > now:
+                    continue
+                self._set(st, self._plan(st, m, bar, end, row, cuts, active, tints))
+
+        def _opacity(self, addr, active, now):
+            """window_opacity(), cached 10 s per (window, focus): refresh() runs on every focus
+            change and 3x per layout event, and this is 2 IPC round trips per terminal."""
+            hit = self.op_cache.get((addr, active))
+            if hit is None or now - hit[1] > 10.0:
+                hit = (window_opacity(addr, active, self.o), now)
+                self.op_cache[(addr, active)] = hit
+            return hit[0]
+
+        def _settled(self, st):
+            st["settle_src"] = 0
+            self.safe(self.refresh, sample="missing")
+            return False
+
+        def _set(self, st, draw):
+            if draw == st["draw"]:
+                return
+            if st["draw"] is None and draw is not None:
+                self._fade_in(st)                        # appearing: ease in, don't pop
+                st["shown"] = time.monotonic() + FADE_MS / 1000 + 0.1
+                # once faded in (the animation is over): the real colours, the seam band and
+                # the alpha fit -- not up to SAMPLE_S later (a terminal kept its dark seam
+                # line for up to 5 s after a workspace switch)
+                self.later(FADE_MS + 130, self.refresh, sample=True)
+            st["draw"] = draw
+            st["area"].queue_draw()
+
+        def _fade_in(self, st):
+            st["fade"] += 1                              # a newer fade stops an older one
+            token, steps = st["fade"], {"n": 0}
+            st["area"].set_opacity(0.0)
+
+            def step():
+                if st["fade"] != token:
+                    return False
+                steps["n"] += 1
+                st["area"].set_opacity(min(1.0, steps["n"] / FADE_STEPS))
+                return steps["n"] < FADE_STEPS
+            GLib.timeout_add(FADE_MS // FADE_STEPS, step)
+
+        def _sample(self, rows, layers):
+            """Fill colours: ONE grim per distinct row height, spanning every monitor that
+            needs it (grim composites across outputs) -- a process start per monitor every few
+            seconds was most of the CPU. Skipped while another layer covers the row; a sample
+            that makes EVERY window much lighter at once (a flash / dimmer the layer check
+            missed) is only believed if the next sample says the same."""
+            by_y = {}
+            for m, row in rows:
+                # the windows' last content rows (just above the fill, never painted by us):
+                # the fill continues what touches it -- foot's padding, an app's status bar.
+                # Bar on top: their second content row (the mirror of b - 2)
+                y = max(r[1] for r in row) + 1 if self.top else min(r[3] for r in row) - 2
+                by_y.setdefault(y, []).append((m, row))
+            for y, group in by_y.items():
+                spans = [(r[0], r[2]) for _m, row in group for r in row]
+                if row_covered(layers, y, spans):
+                    continue
+                x0 = min(m["x"] for m, _ in group)
+                x1 = max(m["x"] + mon_size(m)[0] for m, _ in group)
+                px = grim_row(x0, y, x1 - x0)
+                if not px:
+                    continue
+                new, notch = {}, {}
+                for _m, row in group:
+                    for wx0, _t, wx1, _b, addr in row:
+                        # content reaches x0 + 5 on row b - 2 (the 11 px corner): skip 6
+                        st_ = colour_stops(px, wx0 - x0 + 6, wx1 - x0 - 6)
+                        if st_:
+                            new[addr] = tuple((x + x0, c) for x, c in st_)     # global x
+                            notch[addr] = corner_colours(px, wx0 - x0, wx1 - x0)
+                old = {a: self.colours[a] for a in new if a in self.colours}
+                jump = bool(old) and len(old) == len(new) and all(
+                    stops_luma(new[a]) > stops_luma(old[a]) + JUMP for a in old)
+                if jump and self.jumped != y and time.monotonic() >= self.trust_until:
+                    self.jumped = y                      # believe it only if it repeats
+                    continue
+                self.jumped = None
+                self.colours.update(new)
+                self.notch.update(notch)
+
+        def _sample_tinted(self, st, m, bar, end, row, cuts, klass, layers, now):
+            """See-through windows: one grim of the rows from the window's last content row to
+            the fill just below the seam band. Fits the fill's alpha to the window (fit_alpha)
+            and sets the seam band's colours: per 16 px block, the fill as it will look at that
+            alpha. Only once the fill is fully shown with this alpha; blocks under the pill's
+            notch or a floating window are left out (the gradient bridges them)."""
+            o = self.o
+            if st["draw"] is None or now < st.get("shown", 0):
+                # not on screen yet: a first seam band from the window's own last row, so a
+                # newly shown terminal has no dark seam line while it waits for the full fit
+                for x0, t, x1, b, addr in row:
+                    y = t + 1 if self.top else b - 2
+                    if addr not in self.band and not row_covered(layers, y, [(x0, x1)]):
+                        wrow = grim_row(x0, y, x1 - x0)
+                        if wrow:
+                            self.band[addr] = band_from_row(wrow, x0)
+                            self.notch[addr] = corner_colours(wrow, 0, len(wrow))
+                return
+            bx, _by, _bw, _bh = bar
+            excl = [(bx + end[0] - o["gap"] - 1, bx + end[1] + o["gap"] + 1)]
+            bottom = m["y"] + mon_size(m)[1] - o["gap"]
+            top = m["y"] + o["gap"]
+            for x0, t, x1, b, addr in row:
+                rgba, since, nominal = self.tint_at.get(addr, (None, now, 0.0))
+                # the window's row next to the fill (yw) and the fill just past the seam band
+                # (yf); bar on top: the mirror image, above the window (2026-12-12)
+                if self.top:
+                    yw, yf = t + 1, t - o["seam"] - FEATHER - 4
+                    off = yf < top + o["R"] + 1
+                else:
+                    yw, yf = b - 2, b + o["seam"] + FEATHER + 3
+                    off = yf > bottom - o["R"] - 2
+                if rgba is None or now - since < 0.3 or off:
+                    continue
+                if row_covered(layers, yw, [(x0, x1)]) or row_covered(layers, yf, [(x0, x1)]):
+                    continue
+                lo, hi = min(yw, yf), max(yw, yf)
+                ex = excl + [(cx0 - o["R"] - o["B"], cx1 + o["R"] + o["B"])
+                             for cx0, cy0, cx1, cy1 in cuts if cy0 <= hi and cy1 >= lo]
+                # keep: (window row, fill row) whichever is on top
+                rows = grim_rows(x0, lo, x1 - x0, hi - lo + 1,
+                                 keep=(-1, 0) if self.top else (0, -1))
+                if not rows:
+                    continue
+                wrow, frow = rows
+                pairs, xs = [], []
+                for lx in range(6, x1 - x0 - 6, 16):
+                    lx1 = min(lx + 16, x1 - x0 - 6)
+                    if any(x0 + lx1 > a and x0 + lx < z for a, z in ex):
+                        continue
+                    c, f = mean_colour(wrow, lx, lx1), mean_colour(frow, lx, lx1)
+                    if c and f:
+                        pairs.append((c, f))
+                        xs.append(x0 + (lx + lx1) / 2)
+                if len(pairs) < 3:
+                    continue
+                t, a_now = rgba[:3], rgba[3]
+                cls = klass.get(addr)
+                fit = fit_alpha(pairs, t, a_now)
+                if fit is not None and nominal > 0:
+                    # each window's ratio against ITS configured alpha; the class factor is
+                    # updated once per sample (_finish_tinted). Updated per window, two foot
+                    # windows each read the other's half-applied factor and it see-sawed.
+                    self.fits.setdefault(cls, []).append(fit / nominal)
+                # the band is made in _finish_tinted, at the alpha that will be drawn next
+                self.pending.append((addr, cls, nominal, pairs, xs, t, a_now))
+                # the corner notches: the window's own last row beside its corners (above the
+                # pill there is no fill row to measure; a grey terminal image got teal notches)
+                self.notch[addr] = corner_colours(wrow, 0, len(wrow))
+                if DEBUG:
+                    print(f"[pill-fill] tint {cls}: drawn a={a_now} fit={fit} "
+                          f"blocks={len(pairs)}", file=sys.stderr, flush=True)
+
+        def _finish_tinted(self):
+            """Per see-through class, the median of this sample's fitted / configured alphas
+            (those inside FIT_RANGE) becomes its factor: at most FIT_STEP per sample, ignored
+            if within 0.015 (no redraw for noise). Then each measured window's seam band, as
+            the fill will look at its NEXT alpha (a band made at a rejected fit's alpha would
+            not match the fill drawn under it)."""
+            for cls, ks in self.fits.items():
+                # implausible ratios are dropped, not clamped: clamped, one bad sample (a
+                # wallpaper mid-transition) once drove the factor to its limit
+                ks = sorted(k for k in ks if FIT_RANGE[0] <= k <= FIT_RANGE[1])
+                old = self.alpha_k.get(cls, 1.0)
+                if not ks:
+                    continue
+                k = max(old - FIT_STEP, min(old + FIT_STEP, ks[len(ks) // 2]))
+                if abs(k - old) >= 0.015:
+                    self.alpha_k[cls] = round(k, 3)
+                if DEBUG:
+                    print(f"[pill-fill] alpha {cls}: fits={[round(x, 3) for x in ks]} "
+                          f"k {old} -> {self.alpha_k.get(cls, 1.0)}", file=sys.stderr, flush=True)
+            for addr, cls, nominal, pairs, xs, t, a_now in self.pending:
+                a_next = min(TINT_MAX, nominal * self.alpha_k.get(cls, 1.0))
+                self.band[addr] = tint_band(pairs, xs, t, a_now, round(a_next, 3))
+            self.fits, self.pending = {}, []
+
+        def _plan(self, st, m, bar, end, row, cuts, active, tints=None):
+            H, flip = st["H"], self.top
+            sx = m["x"]                                  # surface origin, global px
+            sy = m["y"] if flip else m["y"] + mon_size(m)[1] - H
+
+            def vy(y0, y1):                              # global span -> surface (mirrored)
+                return mirror_y(y0 - sy, y1 - sy, H) if flip else (y0 - sy, y1 - sy)
+            wins = []
+            for x0, t, x1, b, addr in row:
+                y0, y1 = vy(t, b)
+                wins.append((x0 - sx, y0, x1 - sx, y1, addr == active))
+            bx, by, bw, bh = bar
+            py0, py1 = vy(by, by + bh)
+            pill = (bx + end[0] - sx, py0, bx + end[1] - sx, py1, bh / 2)
+            tints = tints or {}
+
+            def local(stops):                            # global x -> surface x
+                return tuple((x - sx, c) for x, c in stops) if stops else None
+
+            def colour(addr):
+                ends = self.notch.get(addr)
+                if addr in tints:
+                    return ("tint", tints[addr], local(self.band.get(addr)), self.o["seam"], ends)
+                stops = local(self.colours.get(addr))
+                return ("grad", stops, None, 0, ends) if stops else None
+            cols = tuple(colour(r[4]) for r in row)
+            cut = tuple((x0 - sx, vy(y0, y1)[0], x1 - sx, vy(y0, y1)[1])
+                        for x0, y0, x1, y1 in cuts)
+            return (tuple(wins), pill, H, cols, cut, flip)
+
+        # -- events --
+        def _events(self):
+            sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            path = os.path.join(Z.RUNTIME, "hypr", sig or "", ".socket2.sock")
+            try:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(path)
+            except OSError:
+                self.sock = None
+                return
+            self.buf = b""
+            GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP, self._on_event)
+
+        # events that MAY change a monitor's layout; refresh() decides per monitor
+        LAYOUT = {"workspace", "workspacev2", "openwindow", "closewindow", "movewindow",
+                  "movewindowv2", "changefloatingmode", "fullscreen", "activespecial",
+                  "activespecialv2", "focusedmon", "focusedmonv2"}
+
+        def _on_event(self, fd, cond):
+            try:
+                data = self.sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                # the socket closed: exit 1, so Restart=on-failure brings us back (a session
+                # end stops the unit anyway: PartOf=graphical-session.target)
+                self.failed = True
+                self.app.quit()
+                return False
+            self.safe(self._handle, data)
+            return True
+
+        def _handle(self, data):
+            self.buf += data
+            *lines, self.buf = self.buf.split(b"\n")
+            kinds = {ln.split(b">>", 1)[0].decode(errors="replace") for ln in lines}
+            if kinds & {"monitoradded", "monitoraddedv2", "monitorremoved", "monitorremovedv2"}:
+                self.later(600, self.rebuild)
+            if "configreloaded" in kinds:
+                # a look / theme change: new border colours, gaps, rounding, shadow. The plan
+                # doesn't hold them, so redraw every surface (they used to stay stale until the
+                # next layout change), and look again once Hyprland has applied it all
+                self.o = options(self.top)
+                self.op_cache = {}                       # window rules may have changed
+                for st in self.surfaces.values():
+                    st["area"].queue_draw()
+                self.later(100, self.refresh)
+                self.later(600, self.refresh, sample=True)
+            if kinds & self.LAYOUT:
+                # Hyprland may tile a new window a moment after the event: look again shortly
+                self.refresh()
+                for ms in (60, 200):
+                    self.later(ms, self.refresh)
+            elif "activewindowv2" in kinds:
+                self.refresh()
+            if "closelayer" in kinds:                    # slurp / a card closed: fresh colours
+                self.later(150, self.refresh, sample=True)
+
+        def _watch_wallpaper(self):
+            """awww writes ~/.cache/awww/<version>/<output> on every `awww img`. A wallpaper
+            change used to reach the fill only at the next 5 s sample (10 s if every window
+            got much lighter: the jump guard). Now: no sampling during the transition, then a
+            fresh sample right after it, and again a second later."""
+            self.wall_mons = {}
+            self._watch_dir(AWWW_CACHE)
+            try:
+                for d in os.listdir(AWWW_CACHE):
+                    self._watch_dir(os.path.join(AWWW_CACHE, d))
+            except OSError:
+                pass
+
+        def _watch_dir(self, path):
+            """Watch one directory (kept in wall_mons, or it is collected). A new version folder
+            (an awww upgrade) is watched as soon as it appears."""
+            from gi.repository import Gio
+            if path in self.wall_mons or not os.path.isdir(path):
+                return
+            try:
+                mon = Gio.File.new_for_path(path).monitor_directory(Gio.FileMonitorFlags.NONE,
+                                                                   None)
+            except GLib.Error:
+                return
+
+            def changed(_m, f, _o, _ev):
+                p = f.get_path() if f else None
+                if p and os.path.isdir(p):
+                    self.safe(self._watch_dir, p)
+                else:
+                    self.safe(self._wallpaper_changed)
+            mon.connect("changed", changed)
+            self.wall_mons[path] = mon
+
+        def _wallpaper_changed(self):
+            now = time.monotonic()
+            if now < self.wall_until - WALL_MS / 1000 + 0.2:  # one awww img = several events
+                return
+            self.wall_until = now + WALL_MS / 1000
+            self.trust_until = self.wall_until + 3.0
+            if DEBUG:
+                print("[pill-fill] wallpaper changed: sampling paused", file=sys.stderr,
+                      flush=True)
+            self.jumped = None
+            self.later(WALL_MS + 20, self.refresh, sample=True)
+            self.later(WALL_MS + 1200, self.refresh, sample=True)
+
+        def _tick(self):
+            self.safe(self.refresh)
+            return True
+
+        # A PILL RESIZE (2026-12-12): Waybar grows or shrinks the pill when a module shows or
+        # hides (mic alert, media, Pomodoro), and Hyprland sends no event for it. On the 1 s poll
+        # the fill lagged up to a second: a growing pill's new end was covered (while this layer
+        # is mapped above Waybar, i.e. pill-fill started after it), a shrinking one left a band
+        # of bare wallpaper. Waybar's AT-SPI events can't be used: cava alone sends ~230
+        # bounds-changed a second. So the ends are read every PILL_MS (0.12 ms each, objects
+        # cached) while a fill is shown, and a change runs a full refresh, which redraws the
+        # notch at once. Only READABLE ends count: an unreadable read ([]) is left to the 1 s
+        # poll as before -- acted on here, one D-Bus hiccup cleared the fill, and it came back
+        # only after the 640 ms settle + fade, 20x as often as with the poll alone.
+        def _watch_pill(self):
+            self.safe(self._check_pill)
+            return True
+
+        def _check_pill(self):
+            now = time.monotonic()
+            if now < self.pill_pause or self.last_ends is None:
+                return
+            if not any(st["draw"] for st in self.surfaces.values()):
+                return                                   # nothing shown: nothing to move
+            ends = self.pills.ends(self.pill_pid, self.pill_key)
+            if time.monotonic() - now > PILL_SLOW_MS / 1000:
+                # a hung Waybar blocks each read up to the AT-SPI timeout (x2 with the retry);
+                # at 20 reads a second that would freeze this loop, so back off
+                self.pill_pause = time.monotonic() + PILL_BACKOFF_S
+            if ends and ends != self.last_ends:
+                if DEBUG:
+                    print(f"[pill-fill] pill moved: {self.last_ends} -> {ends}",
+                          file=sys.stderr, flush=True)
+                self.refresh()
+
+    ov_ref = {}
+
+    def _draw(area, cr, w, h, st):
+        d = st.get("draw")
+        if not d:
+            return
+        wins, pill, H, cols, cuts, flip = d
+        o = ov_ref["o"].o
+        shp = shapes(wins, pill, H, o)
+        if flip:                                         # bar on top: a mirrored plan
+            cr.translate(0, H)                           # H: the plan's height (top-anchored)
+            cr.scale(1, -1)
+        if DEBUG:
+            print(f"[pill-fill] draw {st['name']}: {w}x{h} shapes={len(shp)} "
+                  f"coloured={sum(c is not None for c in cols)} cuts={len(cuts)} "
+                  f"opacity={area.get_opacity():.2f}", file=sys.stderr, flush=True)
+        draw_shapes(cr, shp, o, cols, o["on"], o["off"], cuts)
+
+    def _passthrough(win):
+        surf = win.get_surface()
+        if surf is not None:
+            surf.set_input_region(cairo.Region())        # click-through everywhere
+
+    # single instance: a second start just activates the running one. PILL_FILL_APP_ID gives a
+    # test copy its own id (memory: a test under the real id drives the live instance)
+    app = Gtk.Application(application_id=os.environ.get("PILL_FILL_APP_ID", "dev.uyanarch.PillFill"))
+
+    def on_activate(a):
+        if "o" not in ov_ref:
+            a.hold()
+            ov_ref["o"] = Overlay(a)
+
+    app.connect("activate", on_activate)
+    rc = app.run([])
+    return 1 if ov_ref.get("o") is not None and ov_ref["o"].failed else rc
+
+
+if __name__ == "__main__" and not os.environ.get("PILL_FILL_TEST"):
+    sys.exit(run())

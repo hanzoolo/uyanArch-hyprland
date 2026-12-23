@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Watch Hyprland monitor events and reconcile the display layout.
+
+Pure-stdlib replacement for Omarchy's `omarchy-hyprland-monitor-watch` (which shells out
+to `socat`). Handles: external connect -> reapply layout; external disconnect -> recover
+internal panel and fall back to laptop-only if the active profile needed the external;
+Hyprland restart / resume-from-suspend -> socket reconnect re-runs reconciliation.
+
+Single instance is enforced with an flock on watch.lock; a second copy exits immediately.
+"""
+
+import fcntl
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(HOME, ".local/state/hypr-monitors")
+LOCK_PATH = os.path.join(STATE_DIR, "watch.lock")
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+
+PROFILE = os.path.join(SCRIPT_DIR, "monitor-profile")
+INTERNAL = os.path.join(SCRIPT_DIR, "monitor-internal")
+MIRROR = os.path.join(SCRIPT_DIR, "monitor-mirror")
+ACTIVE_NAME_FILE = os.path.join(STATE_DIR, "layers/.active-name")
+
+DEBOUNCE_S = 0.4
+RETRY_DELAY_S = 1.5
+EXTERNAL_PROFILES = {"extend-right", "extend-left", "external", "mirror"}
+
+
+def log(*a):
+    print("[monitor-watch]", *a, file=sys.stderr, flush=True)
+
+
+def single_instance():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    fh = open(LOCK_PATH, "a+")  # don't truncate before we hold the lock
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another instance is already running; exiting")
+        sys.exit(0)
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh  # keep ref alive for process lifetime
+
+
+def run(*args):
+    try:
+        subprocess.run(args, check=False, timeout=15)
+    except subprocess.TimeoutExpired:
+        log("timeout:", args)
+
+
+def active_name():
+    try:
+        with open(ACTIVE_NAME_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def external_connected():
+    import glob
+    for path in glob.glob("/sys/class/drm/card*-*/status"):
+        if "eDP" in path:
+            continue
+        try:
+            if open(path).read().strip() == "connected":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def hypr_sees_external():
+    try:
+        out = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=10)
+        import json
+        return any("eDP" not in m["name"] for m in json.loads(out))
+    except Exception:
+        return False
+
+
+_timer_lock = threading.Lock()
+_pending = {"added": None, "removed": None}
+
+
+def on_added():
+    log("external added -> reconcile")
+    name = active_name() or "extend-right"
+    run(PROFILE, "reapply" if active_name() else "extend-right")
+    # Bounded single retry: the display may not be enumerated yet on the first pass.
+    if name in EXTERNAL_PROFILES and not hypr_sees_external():
+        time.sleep(RETRY_DELAY_S)
+        if not hypr_sees_external() and external_connected():
+            log("retry reconcile")
+            run(PROFILE, "reapply")
+
+
+def on_removed():
+    log("monitor removed -> recover")
+    run(INTERNAL, "recover")
+    run(MIRROR, "recover")
+    if active_name() in EXTERNAL_PROFILES and not external_connected():
+        log("active profile needed the external, which is gone -> laptop")
+        run(PROFILE, "laptop")
+
+
+def schedule(kind, fn):
+    def fire():
+        time.sleep(DEBOUNCE_S)
+        with _timer_lock:
+            if _pending[kind] is not threading.current_thread():
+                return
+            _pending[kind] = None
+        fn()
+
+    with _timer_lock:
+        t = threading.Thread(target=fire, daemon=True)
+        _pending[kind] = t
+        t.start()
+
+
+def socket_path():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    if not sig:
+        # derive from the only instance present
+        base = os.path.join(runtime, "hypr")
+        try:
+            sig = sorted(os.listdir(base))[0]
+        except (OSError, IndexError):
+            return None
+    return os.path.join(runtime, "hypr", sig, ".socket2.sock")
+
+
+def watch_loop():
+    while True:
+        path = socket_path()
+        if not path or not os.path.exists(path):
+            time.sleep(2)
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(path)
+                log("connected", path)
+                # Reconcile once on (re)connect: covers Hyprland restart and resume.
+                run(PROFILE, "reapply")
+                buf = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        handle_event(line.decode(errors="ignore"))
+        except OSError as e:
+            log("socket error:", e)
+        log("disconnected; retrying in 2s")
+        time.sleep(2)
+
+
+def handle_event(event):
+    name = event.split(">>", 1)[0]
+    if name in ("monitoradded", "monitoraddedv2"):
+        schedule("added", on_added)
+    elif name in ("monitorremoved", "monitorremovedv2"):
+        schedule("removed", on_removed)
+
+
+if __name__ == "__main__":
+    _lock = single_instance()
+    watch_loop()

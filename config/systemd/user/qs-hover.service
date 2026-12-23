@@ -1,0 +1,13 @@
+[Unit]
+Description=Open Quick Settings when the pointer rests on Waybar's Arch logo (~/.config/hypr/panels/qs-hover)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/hypr/panels/qs-hover
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

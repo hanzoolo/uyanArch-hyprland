@@ -1,0 +1,15 @@
+[Unit]
+Description=Paint windows' frames down beside the Waybar pill (~/.config/hypr/panels/pill-fill)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.config/hypr/panels/pill-fill
+Restart=on-failure
+RestartSec=5
+# decoration only: never competes with what the user is doing
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

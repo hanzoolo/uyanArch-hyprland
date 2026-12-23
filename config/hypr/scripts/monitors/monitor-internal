@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Enable/disable the internal laptop panel; drive lid/clamshell behaviour.
+# Usage: monitor-internal <on|off|toggle|recover|lid-close|lid-open>
+# Adapted from Omarchy's omarchy-hyprland-monitor-internal (+ lid dpms fallback for this system).
+
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+INT="$(internal_name)"; [[ -z "$INT" ]] && INT="eDP-1"
+
+disable_internal() {
+  if ! external_connected; then
+    notify "Can't disable the only active display"
+    return 1
+  fi
+  echo "monitor=$INT,disable" > "$LID_LAYER"
+  reload
+  notify "Laptop display disabled"
+}
+
+enable_internal() {
+  rm -f "$LID_LAYER"
+  reload
+  notify "Laptop display enabled"
+}
+
+case "${1:-toggle}" in
+  on)     enable_internal ;;
+  off)    disable_internal ;;
+  toggle) [[ -f "$LID_LAYER" ]] && enable_internal || disable_internal ;;
+
+  # Clear a stale disable layer if the external is gone (login / monitor-removed / resume).
+  recover)
+    if [[ -f "$LID_LAYER" ]] && ! external_connected; then enable_internal; fi
+    ;;
+
+  lid-close)
+    if external_connected; then
+      disable_internal || true
+    else
+      # No external: just blank the panel, keep the system running (no hypridle installed).
+      hyprctl dispatch dpms off >/dev/null || true
+    fi
+    refresh_waybar
+    ;;
+
+  lid-open)
+    hyprctl dispatch dpms on >/dev/null || true
+    [[ -f "$LID_LAYER" ]] && enable_internal || true
+    refresh_waybar
+    ;;
+
+  *)
+    echo "Usage: $(basename "$0") {on|off|toggle|recover|lid-close|lid-open}" >&2
+    exit 1
+    ;;
+esac

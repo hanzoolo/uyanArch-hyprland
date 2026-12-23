@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Summarise the current monitor setup.
+#   (no arg)  human-readable text
+#   --json    Waybar custom-module JSON ({text,tooltip,class})
+# Used by the Waybar custom/monitors module and monitor-menu.
+
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+RAW="$(active_name)"; [[ -z "$RAW" ]] && RAW="default"
+
+STATE="$RAW"
+CLASS="$RAW"
+if [[ -f "$MIRROR_LAYER" ]]; then STATE="mirror"; CLASS="mirror"
+elif [[ -f "$LID_LAYER" ]]; then STATE="$RAW"; CLASS="clamshell"
+fi
+
+case "$CLASS" in
+  extend-right|extend-left|extend-top|extend-bottom) ICON="󰍹" ;;
+  external)   ICON="󰃟" ;;
+  laptop)     ICON="󰌢" ;;
+  mirror)     ICON="󰑤" ;;
+  clamshell)  ICON="󰋱" ;;
+  *)          ICON="󰍹" ;;
+esac
+
+# "1920x1080@60 x1" per active monitor
+DETAIL=$(hyprctl monitors -j | jq -r '
+  [ .[] | "\(.name)  \(.width)x\(.height)@\(.refreshRate|round)  x\(.scale)"
+    + ( if .mirrorOf != "none" and .mirrorOf != null then "  (mirror)" else "" end) ]
+  | join("\n")')
+COUNT=$(hyprctl monitors -j | jq 'length')
+
+LABEL="$STATE"
+case "$STATE" in
+  extend-right)  LABEL="extend →" ;;
+  extend-left)   LABEL="extend ←" ;;
+  extend-top)    LABEL="extend ↑" ;;
+  extend-bottom) LABEL="extend ↓" ;;
+esac
+
+if [[ "${1:-}" == "--json" ]]; then
+  TIP=$(printf '%s\n\n%s\n\nShift+F11 mirror · Ctrl+F11 laptop panel\nScroll scale · Right-click refresh' \
+        "Display: $STATE  ($COUNT active)" "$DETAIL")
+  jq -cn --arg t "$ICON $LABEL" --arg tip "$TIP" --arg c "$CLASS" \
+    '{text:$t, tooltip:$tip, class:$c, alt:$c}'
+else
+  echo "Profile : $STATE  ($COUNT active)"
+  echo "$DETAIL"
+fi

@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""hypr-switcher -- Alt+Tab window switcher with mini previews (2026-12-15).
+
+A resident GTK4 layer-shell overlay: one horizontal row (wrapping past PER_ROW) of window
+cards, each an app icon + title over a small preview of the window, most recently used first.
+Like Windows' Alt+Tab. Doc: arch-linux/dotfiles/hypr.md > Alt+Tab switcher.
+
+Who does what
+  * Hyprland owns the keys (conf.d/keybinds.conf, submap "switcher"): Alt+Tab / Alt+Shift+Tab /
+    Alt+arrows / Alt+Esc / releasing Alt each run `switcherctl <word>`, which writes one line to
+    the FIFO below. The overlay never takes the keyboard (KeyboardMode.NONE), and the submap is
+    reset by Hyprland itself, so a dead daemon can't trap the keys.
+  * Words: next | prev | commit | cancel | down3 | quit. The first next/prev opens it.
+  * Previews: `grim -T <stableId>` (ext-image-copy-capture, one window, ~20-70 ms at full size)
+    on worker threads; scaled here (grim's own -s is 5x slower). Icons show until they land.
+  * Pick = `focuswindow`, wrapped in cursor:no_warps so the pointer doesn't jump.
+  * Settings (SUPER+I > Input): settings.json next to this file, re-read per open.
+
+Two ways in (self.mode). (A third, "pinned" -- 3/4 fingers up, staying open -- was dropped
+2026-12-16: the sideways slide does the job; a 3-finger swipe up now does nothing.)
+  * keys   -- Alt+Tab: shows after SHOW_DELAY_MS, Hyprland's "switcher" submap, release Alt picks.
+  * touch  -- 3 fingers slid left/right: this daemon reads the touchpad itself (TouchInput, needs
+              the udev rule in touch-access.sh) because Hyprland's `gesture =` lines fire only at
+              the end. The highlight follows the fingers (TouchTracker: one step per step_mm from
+              where they started), lifting picks, a 4th finger cancels.
+
+Runs as the systemd user unit hypr-switcher.service (LD_PRELOAD gtk4-layer-shell, cairo
+renderer). Testing: SWITCHER_TEST=1 imports without starting; window_list() is pure.
+"""
+
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:  # GLib 2.86+: the .desktop lookup moved to GioUnix (Gio's copy is deprecated)
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix
+    DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError):
+    DesktopAppInfo = Gio.DesktopAppInfo
+
+try:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LS
+    HAVE_LS = LS.is_supported()
+except (ValueError, ImportError):
+    HAVE_LS = False
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PANELS = os.path.expanduser("~/.config/hypr/panels")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+FIFO = os.path.join(RUNTIME, "hypr-switcher.fifo")
+LOCK = os.path.join(RUNTIME, "hypr-switcher.lock")
+SETTINGS = os.path.join(HERE, "settings.json")
+SHOW_DESKTOP = os.path.expanduser("~/.config/hypr/scripts/touchpad/show-desktop")
+DEFAULTS = {"preview_px": 220, "all_workspaces": True, "touch_slide": True, "touch_step_mm": 20}
+
+PER_ROW = 6          # cards per row before wrapping (like Windows)
+SHOW_DELAY_MS = 90   # a quick Alt+Tab tap switches without flashing the overlay
+ASPECT = 0.62        # preview box height / width
+
+# children (hyprctl, grim) must not inherit the layer-shell preload
+CHILD_ENV = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+
+
+# --------------------------------------------------------------------------- #
+# pure helpers (tested without GTK running)                                   #
+# --------------------------------------------------------------------------- #
+def load_settings(path=SETTINGS):
+    out = dict(DEFAULTS)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            out.update({k: data[k] for k in DEFAULTS if k in data})
+    except (OSError, ValueError):
+        pass
+    try:
+        out["preview_px"] = max(120, min(400, int(out["preview_px"])))
+    except (TypeError, ValueError):
+        out["preview_px"] = DEFAULTS["preview_px"]
+    out["all_workspaces"] = bool(out["all_workspaces"])
+    out["touch_slide"] = bool(out["touch_slide"])
+    try:
+        out["touch_step_mm"] = max(4.0, min(40.0, float(out["touch_step_mm"])))
+    except (TypeError, ValueError):
+        out["touch_step_mm"] = float(DEFAULTS["touch_step_mm"])
+    return out
+
+
+def window_list(clients, active_ws_id, all_workspaces=True):
+    """The windows to offer, most recently used first.
+
+    Mapped windows on normal workspaces only: special workspaces (id < 0: the dashboard's
+    `dash`, the SUPER+S terminal, the AI bridge) have their own keys."""
+    out = []
+    for c in clients:
+        ws = (c.get("workspace") or {}).get("id", -1)
+        if not c.get("mapped") or not isinstance(ws, int) or ws <= 0:
+            continue
+        if not all_workspaces and ws != active_ws_id:
+            continue
+        out.append(c)
+    # focusHistoryID: 0 = focused now, 1 = the one before, ...; -1 = never focused -> last
+    out.sort(key=lambda c: (c.get("focusHistoryID", -1) < 0, c.get("focusHistoryID", 0)))
+    return out
+
+
+def first_index(n, word):
+    """Where the highlight starts: Alt+Tab on the previous window, Shift on the last one;
+    opened by the touchpad slide on the window you are in."""
+    if n <= 1 or word not in ("next", "prev"):
+        return 0
+    return n - 1 if word == "prev" else 1
+
+
+def step(index, n, word):
+    if n == 0:
+        return 0
+    return (index + (1 if word == "next" else -1)) % n
+
+
+def parse_words(data: bytes):
+    return [w for w in data.decode("utf-8", "replace").split()
+            if w in ("next", "prev", "down3", "commit", "cancel", "quit")]
+
+
+# --------------------------------------------------------------------------- #
+# touchpad: 3 fingers slid sideways (pure; fed raw evdev events)              #
+# --------------------------------------------------------------------------- #
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SYN_REPORT, SYN_DROPPED = 0, 3
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
+TOOL_FINGERS = {0x145: 1, 0x14D: 2, 0x14E: 3, 0x14F: 4, 0x148: 5}   # BTN_TOOL_FINGER..QUINTTAP
+
+
+class TouchTracker:
+    """Turns multi-touch evdev events into the 3-finger gestures this daemon owns once it can
+    read the touchpad: a sideways slide (begin / move(steps) / end(commit)) and a swipe up or
+    down (vertical(direction), on lift). Motion is the mean movement of the contacts present in
+    two frames running, so a finger landing or lifting late doesn't jump the centre. mm units.
+
+    Nothing is decided from the first millimetres (Hyprland picks a direction after ~1 mm and
+    keeps it, so a wobbly start made a sideways slide open things at random -- 2026-12-15):
+      * begin() as soon as the sideways travel reaches START_MM *and* clearly dominates
+        (|dx| >= SIDE_RATIO * |dy|), however the slide started; once begun it stays a slide
+      * move(steps): whole step_mm from the start point, signed (right = +), so sliding back
+        returns to the window you started on
+      * end(True) when the fingers lift (fewer than 3 for GRACE_S, or none); end(False) when a
+        4th finger lands
+      * a contact that never became a slide is judged on lift: vertical("up"/"down") if it
+        travelled VERT_MM and |dy| >= VERT_RATIO * |dx|; anything else (taps, pinches,
+        diagonals) does nothing
+      * every finger must have moved, the same way (TOGETHER of the threshold each): the kernel
+        counts a resting thumb, so 2 fingers scrolling + a thumb are "3 fingers" whose mean
+        moves -- that must not open anything (2026-12-16 review)
+      * SYN_DROPPED (the kernel's buffer overflowed): cancel and forget the contacts"""
+
+    START_MM = 8.0
+    SIDE_RATIO = 1.2
+    VERT_MM = 10.0
+    VERT_RATIO = 1.5
+    GRACE_S = 0.15
+    HYST = 0.2       # of a step: sliding back changes only this far past a boundary (no flicker)
+    TOGETHER = 0.4   # each finger's own travel >= this x the threshold, in the gesture's direction
+
+    def __init__(self, res_x, res_y, on_begin, on_move, on_end, step_mm=12.0, on_vertical=None):
+        self.rx = float(res_x) if res_x else 1.0
+        self.ry = float(res_y) if res_y else 1.0
+        self.on_begin, self.on_move, self.on_end = on_begin, on_move, on_end
+        self.on_vertical = on_vertical or (lambda direction: None)
+        self.step_mm = step_mm
+        self.slot = 0
+        self.pos = {}          # slot -> [x, y] of contacts down now
+        self.last = {}         # slot -> [x, y] last seen (a new contact may not resend both)
+        self.prev = {}         # slot -> (x, y) at the previous frame
+        self.tools = {}
+        self.tracking = False
+        self.dropping = False
+        self._reset()
+
+    def _reset(self):
+        self.travel = {}       # slot -> [mm x, mm y] that finger has moved during this gesture
+        self.dx = self.dy = 0.0
+        self.active = False
+        self.steps = 0
+        self.dropped_at = None
+
+    def fingers(self):
+        for code, n in sorted(TOOL_FINGERS.items(), key=lambda kv: -kv[1]):
+            if self.tools.get(code):
+                return n
+        return 0
+
+    def feed(self, etype, code, value, t):
+        if etype == EV_SYN and code == SYN_DROPPED:
+            if self.tracking:
+                self._finish(False)
+            self.pos.clear()
+            self.prev = {}
+            self.tools.clear()
+            self.dropping = True               # discard everything up to the next SYN_REPORT
+            return
+        if self.dropping:
+            if etype == EV_SYN and code == SYN_REPORT:
+                self.dropping = False
+            return
+        if etype == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if value < 0:
+                    self.pos.pop(self.slot, None)
+                else:
+                    self.pos[self.slot] = list(self.last.get(self.slot, [None, None]))
+            elif code in (ABS_MT_POSITION_X, ABS_MT_POSITION_Y):
+                i = 0 if code == ABS_MT_POSITION_X else 1
+                self.pos.setdefault(self.slot, [None, None])[i] = value
+                self.last.setdefault(self.slot, [None, None])[i] = value
+        elif etype == EV_KEY and code in TOOL_FINGERS:
+            self.tools[code] = value
+        elif etype == EV_SYN and code == SYN_REPORT:
+            self._frame(t)
+
+    def _frame(self, t):
+        n = self.fingers()
+        if n == 3:
+            if not self.tracking:
+                self._reset()
+                self.tracking = True
+            else:
+                self.dropped_at = None
+                self._accumulate()
+        elif self.tracking:
+            if n >= 4:
+                self._finish(False)
+            elif n == 0:
+                self._finish(True)
+            elif self.dropped_at is None:
+                self.dropped_at = t
+            elif t - self.dropped_at >= self.GRACE_S:
+                self._finish(True)
+        self.prev = {s: (p[0], p[1]) for s, p in self.pos.items() if None not in p}
+
+    def flush(self, t):
+        """No events for a while (fingers resting, or the last ones lifted quietly)."""
+        if self.tracking and self.dropped_at is not None and t - self.dropped_at >= self.GRACE_S:
+            self._finish(True)
+
+    def _accumulate(self):
+        common = [s for s, p in self.pos.items() if None not in p and s in self.prev]
+        if not common:
+            return
+        for s in common:
+            t = self.travel.setdefault(s, [0.0, 0.0])
+            t[0] += (self.pos[s][0] - self.prev[s][0]) / self.rx
+            t[1] += (self.pos[s][1] - self.prev[s][1]) / self.ry
+        self.dx += sum(self.pos[s][0] - self.prev[s][0] for s in common) / len(common) / self.rx
+        self.dy += sum(self.pos[s][1] - self.prev[s][1] for s in common) / len(common) / self.ry
+        if (not self.active and abs(self.dx) >= self.START_MM
+                and abs(self.dx) >= self.SIDE_RATIO * abs(self.dy)
+                and self._together(0, self.dx, self.START_MM, only_down=True)):
+            self.active = True
+            self.on_begin()
+        if self.active:
+            pos = self.dx / self.step_mm                   # in steps; truncated toward 0, so
+            s = self.steps                                 # sliding back to the start = 0
+            t = int(pos)
+            if t != s:
+                # Outward (further from the start, same side): change right at the boundary,
+                # so a window really is step_mm of travel. Back toward the start (or across
+                # it): only HYST past the boundary being left -- that gap is what stops a
+                # finger resting on a boundary from flickering. (Applying HYST both ways made
+                # the first window need 24 mm on a 20 mm setting -- 2026-12-16 review.)
+                outward = abs(t) > abs(s) and (s == 0 or (t > 0) == (s > 0))
+                if outward or (pos <= s - self.HYST if s > 0 else pos >= s + self.HYST):
+                    self.steps = t
+                    self.on_move(t)
+
+    def _together(self, axis, total, threshold, only_down=False):
+        """Did all three fingers move this way themselves (not one resting thumb)?"""
+        moved = [t[axis] for s, t in self.travel.items() if not only_down or s in self.pos]
+        need = self.TOGETHER * threshold
+        return len(moved) >= 3 and all(abs(m) >= need and (m > 0) == (total > 0) for m in moved)
+
+    def _finish(self, commit):
+        if self.active:
+            self.on_end(commit)
+        elif (commit and abs(self.dy) >= self.VERT_MM
+              and abs(self.dy) >= self.VERT_RATIO * abs(self.dx)
+              and self._together(1, self.dy, self.VERT_MM)):
+            self.on_vertical("up" if self.dy < 0 else "down")
+        self.tracking = False
+        self._reset()
+
+
+# --------------------------------------------------------------------------- #
+# Hyprland                                                                    #
+# --------------------------------------------------------------------------- #
+def hypr_json(*args):
+    r = subprocess.run(["hyprctl", "-j", *args], capture_output=True, text=True,
+                       timeout=2, env=CHILD_ENV)
+    return json.loads(r.stdout)
+
+
+def hypr(*args):
+    subprocess.run(["hyprctl", *args], capture_output=True, timeout=2, env=CHILD_ENV)
+
+
+def current_submap():
+    """Hyprland's current submap ("default" outside any), or None if it can't be read."""
+    try:
+        r = subprocess.run(["hyprctl", "submap"], capture_output=True, text=True,
+                           timeout=1, env=CHILD_ENV)
+        return r.stdout.strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def focus(address):
+    """focuswindow without warping the pointer (it warps here: cursor:no_warps 0)."""
+    try:
+        orig = hypr_json("getoption", "cursor:no_warps").get("int", 0)
+    except Exception:  # noqa: BLE001
+        orig = 0
+    hypr("--batch", f"keyword cursor:no_warps 1 ; dispatch focuswindow address:{address} ; "
+                    f"keyword cursor:no_warps {int(orig)}")
+
+
+def capture(stable_id, box_w, box_h):
+    """A preview pixbuf of one window, fitted inside box_w x box_h, or None."""
+    try:
+        r = subprocess.run(["grim", "-T", str(stable_id), "-t", "ppm", "-"],
+                           capture_output=True, timeout=3, env=CHILD_ENV)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        loader = GdkPixbuf.PixbufLoader.new_with_type("pnm")
+        loader.write(r.stdout)
+        loader.close()
+        pb = loader.get_pixbuf()
+        w, h = pb.get_width(), pb.get_height()
+        k = min(box_w / w, box_h / h)
+        return pb.scale_simple(max(1, int(w * k)), max(1, int(h * k)),
+                               GdkPixbuf.InterpType.BILINEAR)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_ICONS = {}
+
+
+def app_icon(cls):
+    """A Gio.Icon for a window class, from its .desktop file; a generic one if none."""
+    if cls in _ICONS:
+        return _ICONS[cls]
+    icon = None
+    for cand in (cls, cls.lower(), cls.split(".")[-1].lower()):
+        if not cand:
+            continue
+        try:
+            info = DesktopAppInfo.new(cand + ".desktop")
+        except TypeError:
+            info = None
+        if info and info.get_icon():
+            icon = info.get_icon()
+            break
+    if icon is None and cls:
+        for group in DesktopAppInfo.search(cls) or []:
+            for did in group:
+                info = DesktopAppInfo.new(did)
+                if info and info.get_icon():
+                    icon = info.get_icon()
+                    break
+            if icon:
+                break
+    if icon is None:
+        icon = Gio.ThemedIcon.new("application-x-executable")
+    _ICONS[cls] = icon
+    return icon
+
+
+def log(msg):
+    """One line per gesture decision in the journal (journalctl --user -u hypr-switcher)."""
+    print(f"hypr-switcher: {msg}", file=sys.stderr, flush=True)
+
+
+def safe(keep=False):
+    """GLib drops a timer/watch whose callback raised (memory: glib-callback-exception);
+    log and return ``keep`` instead (True for the FIFO watch, which must survive)."""
+    def deco(fn):
+        def wrapper(*a):
+            try:
+                return fn(*a)
+            except Exception as exc:  # noqa: BLE001
+                print(f"hypr-switcher: {fn.__name__}: {exc!r}", file=sys.stderr, flush=True)
+                return keep
+        wrapper.__name__ = fn.__name__
+        return wrapper
+    return deco
+
+
+def find_touchpad():
+    """/dev/input/eventN of the built-in touchpad, from sysfs (readable without permission):
+    a device named "...Touchpad" that reports three-finger contacts. None if there is none."""
+    base = "/sys/class/input"
+    for name in sorted(os.listdir(base)):
+        if not name.startswith("event"):
+            continue
+        try:
+            with open(f"{base}/{name}/device/name", encoding="utf-8") as fh:
+                dev_name = fh.read().strip()
+            with open(f"{base}/{name}/device/capabilities/key", encoding="utf-8") as fh:
+                words = fh.read().split()
+        except OSError:
+            continue
+        bits = 0
+        for i, w in enumerate(reversed(words)):
+            bits |= int(w, 16) << (64 * i)
+        if "touchpad" in dev_name.lower() and bits >> 0x14E & 1:
+            return f"/dev/input/{name}"
+    return None
+
+
+class TouchInput:
+    """Reads the touchpad (never grabs it: Hyprland and apps keep getting every event) and feeds
+    a TouchTracker. Without read access (no udev rule yet) it retries every RETRY_S quietly."""
+
+    RETRY_S = 20
+
+    def __init__(self, sw):
+        self.sw = sw
+        self.dev = None
+        self.tracker = None
+        self.warned = False
+        self.flush_id = 0
+        self.last_ev_t = 0.0                  # the touchpad's own clock at the last event...
+        self.last_mono = 0.0                  # ...and ours then: flush() times stay in its clock
+        GLib.idle_add(self._open)
+
+    @safe()
+    def _open(self):
+        try:
+            import evdev
+        except ImportError:
+            print("hypr-switcher: python-evdev missing; no touchpad slide", file=sys.stderr)
+            return False
+        path = find_touchpad()
+        try:
+            if path is None:
+                raise FileNotFoundError("no touchpad found")
+            dev = evdev.InputDevice(path)
+        except OSError as exc:
+            if not self.warned:
+                print(f"hypr-switcher: touchpad slide off until it can read {path}: {exc} "
+                      f"(run hypr/switcher/touch-access.sh once)", file=sys.stderr, flush=True)
+                self.warned = True
+            GLib.timeout_add_seconds(self.RETRY_S, self._open)
+            return False
+        ax = dev.absinfo(ABS_MT_POSITION_X)
+        ay = dev.absinfo(ABS_MT_POSITION_Y)
+        self.dev = dev
+        self.tracker = TouchTracker(ax.resolution, ay.resolution,
+                                    self.sw.touch_begin, self.sw.touch_move, self.sw.touch_end,
+                                    on_vertical=self.sw.touch_vertical)
+        GLib.io_add_watch(dev.fd, GLib.PRIORITY_HIGH, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                          self._on_input)
+        print(f"hypr-switcher: reading {path} ({dev.name}, {ax.resolution}x{ay.resolution} u/mm)",
+              file=sys.stderr, flush=True)
+        self.warned = False
+        return False
+
+    def _lost(self):
+        try:
+            self.dev.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.dev = None
+        if self.tracker is not None and self.tracker.active:
+            self.sw.touch_end(False)
+        self.tracker = None
+        GLib.timeout_add_seconds(2, self._open)
+
+    @safe(keep=True)
+    def _on_input(self, _fd, cond):
+        if cond & (GLib.IO_HUP | GLib.IO_ERR):
+            self._lost()
+            return False
+        try:
+            for ev in self.dev.read():
+                self.last_ev_t = ev.timestamp()
+                self.last_mono = time.monotonic()
+                self.tracker.feed(ev.type, ev.code, ev.value, self.last_ev_t)
+        except BlockingIOError:
+            pass
+        except OSError:                      # device gone (suspend, unplug)
+            self._lost()
+            return False
+        if self.tracker.dropped_at is not None and not self.flush_id:
+            self.flush_id = GLib.timeout_add(int(TouchTracker.GRACE_S * 1000) + 50, self._flush)
+        return True
+
+    @safe()
+    def _flush(self):
+        """Fingers went below 3 and then nothing came (resting, or lifted quietly). Re-arms
+        itself while a drop is still pending: a finger can come back and leave again."""
+        tr = self.tracker
+        if tr is not None:
+            tr.flush(self.last_ev_t + (time.monotonic() - self.last_mono))
+            if tr.tracking and tr.dropped_at is not None:
+                return True
+        self.flush_id = 0
+        return False
+
+
+def _card_clicked(gesture, _n, _x, _y):
+    """Module-level so a card's handler doesn't capture the card (memory: dropped widget leaks)."""
+    card = gesture.get_widget()
+    APP.pick(card.sw_index)
+
+
+# --------------------------------------------------------------------------- #
+# the overlay                                                                 #
+# --------------------------------------------------------------------------- #
+class Switcher:
+    def __init__(self):
+        self.open = False
+        self.shown = False
+        self.windows = []
+        self.index = 0
+        self.cards = []
+        self.gen = 0
+        self.show_timer = 0
+        self.mode = None
+        self.touching = False
+        self.touch_base = 0
+        self.settings = dict(DEFAULTS)
+        self._css()
+        self._build()
+        self._fifo()
+        self.touch = TouchInput(self)
+
+    # -- setup ---------------------------------------------------------------
+    def _css(self):
+        css = ""
+        try:
+            sys.path.insert(0, PANELS)
+            from _panel import derived_css  # themed .card look of the control panels
+            css = derived_css(os.path.join(PANELS, "style.css"), "panel")
+        except Exception as exc:  # noqa: BLE001
+            print(f"hypr-switcher: panel css: {exc!r}", file=sys.stderr)
+        with open(os.path.join(HERE, "style.css"), encoding="utf-8") as fh:
+            css += "\n" + fh.read()
+        prov = Gtk.CssProvider()
+        prov.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def _build(self):
+        # resizable stays True (the default). It mattered for the old full-screen pinned mode:
+        # a non-resizable GTK window is sized to its content, beating layer-shell's stretch.
+        win = Gtk.Window(title="Window switcher", decorated=False)
+        win.add_css_class("switcher-window")
+        if HAVE_LS:
+            LS.init_for_window(win)
+            LS.set_namespace(win, "hypr-switcher")
+            LS.set_layer(win, LS.Layer.OVERLAY)
+            LS.set_keyboard_mode(win, LS.KeyboardMode.NONE)
+            LS.set_exclusive_zone(win, -1)      # centred on the whole screen, ignore the bar
+        self.win = win
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                            halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.card.add_css_class("card")
+        self.card.add_css_class("switcher")
+        win.set_child(self.card)
+
+    def _fifo(self):
+        try:
+            if not stat.S_ISFIFO(os.lstat(FIFO).st_mode):
+                os.unlink(FIFO)               # something else squats the name
+        except FileNotFoundError:
+            pass
+        if not os.path.exists(FIFO):
+            os.mkfifo(FIFO, 0o600)
+        # O_RDWR: we are always a writer too, so the pipe never reports EOF/HUP and
+        # switcherctl's open() never blocks while we run
+        self.fd = os.open(FIFO, os.O_RDWR | os.O_NONBLOCK)
+        GLib.io_add_watch(self.fd, GLib.PRIORITY_HIGH, GLib.IO_IN, self._on_fifo)
+
+    # -- commands ------------------------------------------------------------
+    @safe(keep=True)
+    def _on_fifo(self, _fd, _cond):
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        for word in parse_words(data):
+            self.command(word)
+        return GLib.SOURCE_CONTINUE
+
+    def command(self, word):
+        if word == "quit":
+            self.close()
+            APP_LOOP.quit()
+        elif word in ("next", "prev"):
+            if not self.open:
+                self.start(word)
+            elif self.windows:
+                self.select(step(self.index, len(self.windows), word))
+        elif word == "down3":
+            # Hyprland's own 3-finger down line. While we can read the touchpad we judge that
+            # swipe ourselves (TouchTracker; Hyprland decides after ~1 mm), so its word is
+            # ignored; without access it is all there is.
+            if self.touch.tracker is None:
+                self.touch_vertical("down", source="hyprland")
+        elif word == "commit":
+            if self.open:
+                self.pick(self.index)
+        elif word == "cancel":
+            self.close()
+
+    def touch_vertical(self, direction, source="touchpad"):
+        if direction == "up":
+            log(f"3 fingers up ({source}): unused")   # the swipe-up switcher was dropped
+            return
+        log(f"3 fingers {direction} ({source})")
+        if self.open:                       # down while the switcher is up: just close it
+            self.close()
+        else:
+            subprocess.Popen([SHOW_DESKTOP], env=CHILD_ENV, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    # -- touchpad slide (TouchTracker callbacks) -------------------------------
+    def touch_begin(self):
+        settings = load_settings()
+        if not settings["touch_slide"]:
+            log("3-finger slide: off in Settings")
+            return
+        log("3-finger slide: open")
+        if self.touch.tracker is not None:
+            self.touch.tracker.step_mm = settings["touch_step_mm"]
+        if not self.open:
+            self.start("touch")
+            if not self.open:
+                return
+        self.touching = True
+        self.touch_base = self.index          # sliding inside an open switcher moves from here
+
+    def touch_move(self, steps):
+        if self.touching and self.open and self.windows:
+            self.select((self.touch_base + steps) % len(self.windows))
+
+    def touch_end(self, commit):
+        if not self.touching:
+            return
+        log(f"3-finger slide: {'pick' if commit else 'cancel'} index {self.index}")
+        self.touching = False
+        if not self.open:
+            return
+        if commit:
+            self.pick(self.index)
+        else:
+            self.close()
+
+    # -- open / pick / close -------------------------------------------------
+    def start(self, word):
+        self.settings = load_settings()
+        clients = hypr_json("clients")
+        active = hypr_json("activeworkspace").get("id", 0)
+        self.windows = window_list(clients, active, self.settings["all_workspaces"])
+        if not self.windows:
+            hypr("dispatch", "submap", "reset")
+            return
+        self.open = True
+        self.mode = "keys" if word in ("next", "prev") else "touch"
+        self.gen += 1
+        self.index = first_index(len(self.windows), word)
+        self._fill()
+        if self.mode == "keys":
+            self.show_timer = GLib.timeout_add(SHOW_DELAY_MS, self._show)
+        else:
+            self._show()                      # a slide is deliberate: no tap delay
+
+    @safe()
+    def _show(self):
+        self.show_timer = 0
+        if not self.open:
+            return False
+        if self.mode == "keys" and current_submap() not in ("switcher", None):
+            # Alt is already up: Hyprland's release bind left the submap. Its `commit` word was
+            # sent by a separate process and can arrive before our `next` (then ignored), so act
+            # on the release here: a quick tap = switch to the previous window, never a card
+            # left open with nothing to close it (2026-12-16 review).
+            log("Alt released before the card showed: quick switch")
+            self.pick(self.index)
+            return False
+        if HAVE_LS:
+            mon = self._focused_monitor()
+            if mon is not None:
+                LS.set_monitor(self.win, mon)
+        self.win.set_default_size(1, 1)       # re-fit: fewer windows than last time -> smaller
+        self.win.set_visible(True)
+        self.shown = True
+        return False
+
+    def _focused_monitor(self):
+        try:
+            name = next(m["name"] for m in hypr_json("monitors") if m.get("focused"))
+        except Exception:  # noqa: BLE001
+            return None
+        mons = Gdk.Display.get_default().get_monitors()
+        for i in range(mons.get_n_items()):
+            m = mons.get_item(i)
+            if m.get_connector() == name:
+                return m
+        return None
+
+    def pick(self, index):
+        if not self.open:
+            return
+        target = self.windows[index] if 0 <= index < len(self.windows) else None
+        self.hide()
+        hypr("dispatch", "submap", "reset")   # a mouse pick ends the switch too
+        if target and index != 0:             # 0 = the window already focused
+            focus(target["address"])
+
+    def close(self):
+        """Hide and leave the switcher submap (a cancelled Alt+Tab, or a touch cancel)."""
+        was_open = self.open
+        self.hide()
+        if was_open:
+            hypr("dispatch", "submap", "reset")
+
+    def hide(self):
+        self.open = False
+        self.touching = False
+        self.gen += 1                         # drop previews still in flight
+        if self.show_timer:
+            GLib.source_remove(self.show_timer)
+            self.show_timer = 0
+        if self.shown:
+            self.win.set_visible(False)
+            self.shown = False
+        self._clear()
+
+    # -- cards ---------------------------------------------------------------
+    def _clear(self):
+        child = self.card.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.card.remove(child)
+            child = nxt
+        self.cards = []
+
+    def _fill(self):
+        self._clear()
+        pw = self.settings["preview_px"]
+        ph = int(pw * ASPECT)
+        row = None
+        for i, w in enumerate(self.windows):
+            if i % PER_ROW == 0:
+                row = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+                self.card.append(row)
+            row.append(self._card(i, w, pw, ph))
+        self._mark()
+        gen = self.gen
+        for i, w in enumerate(self.windows):
+            threading.Thread(target=self._grab, args=(gen, i, w.get("stableId"), pw, ph),
+                             daemon=True).start()
+
+    def _card(self, i, w, pw, ph):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("sw-card")
+        card.sw_index = i
+
+        head = Gtk.Box(spacing=6)
+        icon = Gtk.Image.new_from_gicon(app_icon(w.get("class") or w.get("initialClass") or ""))
+        icon.set_pixel_size(18)
+        head.append(icon)
+        title = Gtk.Label(label=w.get("title") or w.get("class") or "?", xalign=0, hexpand=True,
+                          ellipsize=Pango.EllipsizeMode.END, max_width_chars=1)
+        title.add_css_class("sw-title")
+        head.append(title)
+        ws = Gtk.Label(label=str((w.get("workspace") or {}).get("name", "")))
+        ws.add_css_class("sw-ws")
+        head.append(ws)
+        card.append(head)
+
+        frame = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        frame.add_css_class("sw-preview")
+        frame.set_size_request(pw, ph)
+        big = Gtk.Image.new_from_gicon(app_icon(w.get("class") or ""))
+        big.set_pixel_size(min(64, ph // 2))
+        frame.set_halign(Gtk.Align.FILL)
+        big.set_halign(Gtk.Align.CENTER)
+        big.set_valign(Gtk.Align.CENTER)
+        big.set_hexpand(True)
+        frame.append(big)
+        card.append(frame)
+        card.set_size_request(pw, -1)
+        # explicit no-expand: stops a child's hexpand (the title) propagating to the row, where a
+        # lone card on the last row would be stretched to the full width -- and the window sized
+        # for that stretched (and much taller, aspect-kept) preview
+        card.set_hexpand(False)
+        card.set_vexpand(False)
+
+        click = Gtk.GestureClick()
+        click.connect("released", _card_clicked)
+        card.add_controller(click)
+        self.cards.append((card, frame))
+        return card
+
+    def _grab(self, gen, i, stable_id, pw, ph):
+        if stable_id is None:
+            return
+        pb = capture(stable_id, pw, ph)
+        if pb is not None:
+            GLib.idle_add(self._set_preview, gen, i, pb)
+
+    @safe()
+    def _set_preview(self, gen, i, pb):
+        if gen != self.gen or i >= len(self.cards):
+            return False
+        _card, frame = self.cards[i]
+        child = frame.get_first_child()
+        if child is not None:
+            frame.remove(child)
+        fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+        tex = Gdk.MemoryTexture.new(pb.get_width(), pb.get_height(), fmt,
+                                    pb.read_pixel_bytes(), pb.get_rowstride())
+        pic = Gtk.Picture.new_for_paintable(tex)
+        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+        pic.set_can_shrink(False)             # already scaled to fit: natural size = its pixels
+        pic.set_halign(Gtk.Align.CENTER)
+        pic.set_valign(Gtk.Align.CENTER)
+        pic.set_hexpand(True)
+        frame.append(pic)
+        return False
+
+    def select(self, index):
+        self.index = index
+        self._mark()
+
+    def _mark(self):
+        for i, (card, _frame) in enumerate(self.cards):
+            if i == self.index:
+                card.add_css_class("selected")
+            else:
+                card.remove_css_class("selected")
+
+
+APP = None
+APP_LOOP = None
+
+
+def set_process_name(name=b"hypr-switcher"):
+    """`#!/usr/bin/env python3` leaves the process called python3; switcherctl finds the
+    daemon with `pgrep -x hypr-switcher` (by name -- `pgrep -f` can match its own shell)."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, ctypes.c_char_p(name), 0, 0, 0)   # PR_SET_NAME
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def main():
+    global APP, APP_LOOP
+    set_process_name()
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("hypr-switcher: already running", file=sys.stderr)
+        return 0
+    Gtk.init()
+    APP_LOOP = GLib.MainLoop()
+    APP = Switcher()
+    try:
+        APP_LOOP.run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__" and not os.environ.get("SWITCHER_TEST"):
+    sys.exit(main())
